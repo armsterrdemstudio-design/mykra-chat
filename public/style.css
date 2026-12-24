@@ -1,0 +1,28 @@
+:root { --grad: linear-gradient(135deg, #ec4899, #6366f1); --bg: #fdfbff; --ink: #231b2e; --mute: #80758f; --card: #ffffff; --line: #ece6f7; }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: -apple-system, system-ui, sans-serif; background: var(--bg); color: var(--ink); }
+h1 { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+#auth, #app { max-width: 480px; margin: 0 auto; padding: 16px; }
+input, select, textarea { width: 100%; padding: 10px; margin: 6px 0; border: 1px solid var(--line); border-radius: 10px; font-size: 15px; }
+button { background: var(--grad); color: #fff; border: none; border-radius: 10px; padding: 10px 14px; margin: 4px 2px; font-size: 14px; cursor: pointer; }
+button.on { outline: 2px solid #6366f1; }
+.mute { color: var(--mute); font-size: 13px; }
+#tabs { display: flex; gap: 6px; margin-bottom: 10px; }
+#tabs button { flex: 1; background: var(--card); color: var(--ink); border: 1px solid var(--line); }
+#tabs button.on { background: var(--grad); color: #fff; }
+.row { display: flex; justify-content: space-between; align-items: center; padding: 10px; border-bottom: 1px solid var(--line); }
+.list { background: var(--card); border-radius: 12px; overflow: hidden; }
+.toolbar { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
+.profilebox { background: var(--card); border-radius: 14px; padding: 14px; }
+.roomhead { display: flex; align-items: center; gap: 8px; padding: 8px 0; }
+.log { height: 55vh; overflow-y: auto; background: var(--card); border-radius: 12px; padding: 10px; margin-bottom: 8px; }
+.bub { max-width: 75%; padding: 8px 12px; border-radius: 14px; margin: 6px 0; background: #f3effa; }
+.bub.out { margin-left: auto; background: var(--grad); color: #fff; }
+.bub.sys { text-align: center; max-width: 100%; background: none; color: var(--mute); }
+.composer { display: flex; gap: 6px; }
+.composer input { flex: 1; margin: 0; }
+.moneybar { display: flex; gap: 6px; margin-bottom: 8px; }
+.toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 10px 16px; border-radius: 10px; }
+.modal { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: flex; align-items: center; justify-content: center; }
+.modalbox { background: #fff; border-radius: 14px; padding: 16px; width: 90%; max-width: 420px; }
+.mbtns { display: flex; justify-content: flex-end; gap: 6px; margin-top: 10px; }

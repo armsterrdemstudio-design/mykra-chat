@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RSA Chat</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="auth">
+    <h1>RSA Chat</h1>
+    <form id="authform">
+      <input id="ln" placeholder="Username" autocomplete="username">
+      <input id="lp" type="password" placeholder="Password (8+ characters)" autocomplete="current-password">
+      <button id="lbtn" type="submit">Log in</button>
+    </form>
+    <button data-a="switchMode">New here? Create an account</button>
+    <p id="autherr" class="mute"></p>
+  </div>
+  <div id="app" hidden>
+    <div id="tabs">
+      <button data-tab="chats" class="on">Chats</button>
+      <button data-tab="friends">Friends</button>
+      <button data-tab="profile">Profile</button>
+    </div>
+    <div id="view"></div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
