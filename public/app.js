@@ -4,6 +4,8 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 
 const S = {
   me: null, mode: 'login', tab: 'chats', rooms: {}, cur: null, friends: [], incoming: [], outgoing: [], balance: 0, hasPin: false,
+  verifyTier: 0, myShop: null, ordersAsBuyer: [], ordersAsSeller: [],
+  shopSub: 'browse', shopList: [], shopDetail: null, cart: {}, shopQuery: '', shopCategory: '',
 };
 
 async function act(body) {
@@ -26,6 +28,8 @@ function connectStream() {
 function handleEvent(d) {
   if (d.t === 'init') {
     S.rooms = d.rooms; S.friends = d.friends; S.incoming = d.incoming; S.outgoing = d.outgoing; S.balance = d.balance; S.hasPin = d.hasPin;
+    S.verifyTier = d.verifyTier || 0; S.myShop = d.myShop || null;
+    S.ordersAsBuyer = (d.orders && d.orders.asBuyer) || []; S.ordersAsSeller = (d.orders && d.orders.asSeller) || [];
     renderTab();
   } else if (d.t === 'room') {
     S.rooms[d.room.id] = d.room; renderTab();
@@ -36,6 +40,11 @@ function handleEvent(d) {
     if (S.cur === d.room) appendMsg(d.msg); else renderTab();
   } else if (d.t === 'balance') {
     S.balance = d.balance; if (S.tab === 'profile' && !S.cur) renderTab();
+  } else if (d.t === 'order') {
+    const upd = list => { const i = list.findIndex(o => o.id === d.order.id); if (i >= 0) list[i] = d.order; else list.unshift(d.order); };
+    if (d.order.buyer === S.me) upd(S.ordersAsBuyer);
+    if (d.order.shopOwner === S.me) upd(S.ordersAsSeller);
+    if (S.tab === 'shops' && !S.cur) renderTab();
   }
 }
 
@@ -55,7 +64,68 @@ function renderTab() {
       <button data-a="pinUI">${S.hasPin ? 'Change payment PIN' : 'Set up payment PIN'}</button>
       <button data-a="logout">Log out</button>
       </div>`;
+  } else if (S.tab === 'shops') {
+    renderShops(view);
   }
+}
+
+function money(c) { return 'R' + (c / 100).toFixed(2); }
+
+function renderShops(view) {
+  if (!S.verifyTier) {
+    view.innerHTML = `<div class="profilebox"><h3>Verify your ID to use shops</h3>
+      <p class="mute">Opening a shop or placing an order requires a quick one-time ID verification.</p>
+      <button data-a="verifyStartUI">Verify my ID</button></div>`;
+    return;
+  }
+  if (S.shopDetail) return renderShopDetail(view);
+  const subs = `<div class="toolbar">
+    <button data-a="shopSub" data-sub="browse" class="${S.shopSub === 'browse' ? 'on' : ''}">Browse</button>
+    <button data-a="shopSub" data-sub="mine" class="${S.shopSub === 'mine' ? 'on' : ''}">My shop</button>
+    <button data-a="shopSub" data-sub="orders" class="${S.shopSub === 'orders' ? 'on' : ''}">Orders</button>
+  </div>`;
+  if (S.shopSub === 'browse') {
+    view.innerHTML = subs + `<div class="toolbar">
+      <input id="shq" placeholder="Search shops" value="${esc(S.shopQuery)}">
+      <select id="shcat"><option value="">All categories</option>${['food', 'grocery', 'retail', 'other'].map(c => `<option value="${c}" ${S.shopCategory === c ? 'selected' : ''}>${c}</option>`).join('')}</select>
+      <button data-a="shopSearch">Search</button></div>
+      <div class="list" id="shoplist">${S.shopList.length ? S.shopList.map(s => `<div class="row" data-a="shopOpenDetail" data-id="${esc(s.id)}"><b>${esc(s.name)}</b><small class="mute">${esc(s.category)}</small></div>`).join('') : '<p class="mute">Search for a shop above.</p>'}</div>`;
+  } else if (S.shopSub === 'mine') {
+    if (!S.myShop) {
+      view.innerHTML = subs + `<div class="profilebox"><h3>Open your shop</h3>
+        <input id="shname" placeholder="Shop name">
+        <select id="shcat2">${['food', 'grocery', 'retail', 'other'].map(c => `<option value="${c}">${c}</option>`).join('')}</select>
+        <button data-a="shopOpenUI">Open shop</button></div>`;
+    } else {
+      const s = S.myShop;
+      view.innerHTML = subs + `<div class="profilebox"><h2>${esc(s.name)}</h2><p class="mute">${esc(s.category)}${s.suspended ? ' — suspended' : ''}</p>
+        <div class="toolbar"><input id="itname" placeholder="Item name"><input id="itprice" placeholder="Price (R)" type="number" step="0.01"><button data-a="itemAddUI">Add item</button></div>
+        <div class="list">${s.items.length ? s.items.map(i => `<div class="row"><b>${esc(i.name)}</b><span>${money(i.priceCents)}</span><button data-a="itemRemoveUI" data-id="${esc(i.id)}">Remove</button></div>`).join('') : '<p class="mute">No items yet.</p>'}</div></div>`;
+    }
+  } else if (S.shopSub === 'orders') {
+    const sellerRows = S.ordersAsSeller.map(o => orderRowHTML(o, true)).join('') || '<p class="mute">No orders on your shop yet.</p>';
+    const buyerRows = S.ordersAsBuyer.map(o => orderRowHTML(o, false)).join('') || '<p class="mute">You have not placed any orders yet.</p>';
+    view.innerHTML = subs + (S.myShop ? `<h3>Orders on your shop</h3><div class="list">${sellerRows}</div>` : '') + `<h3>Your orders</h3><div class="list">${buyerRows}</div>`;
+  }
+}
+
+const ORDER_NEXT = { placed: ['accepted', 'rejected'], accepted: ['preparing', 'cancelled'], preparing: ['ready', 'cancelled'], ready: ['out_for_delivery', 'completed'], out_for_delivery: ['completed'] };
+const ORDER_CANCELLABLE = ['placed', 'accepted', 'preparing'];
+
+function orderRowHTML(o, asSeller) {
+  const lines = o.lines.map(l => `${l.qty}x ${esc(l.name)}`).join(', ');
+  let btns = '';
+  if (asSeller) btns = (ORDER_NEXT[o.status] || []).filter(n => n !== 'cancelled').map(n => `<button data-a="orderAdvance" data-id="${esc(o.id)}" data-status="${n}">${n.replace(/_/g, ' ')}</button>`).join('');
+  else if (ORDER_CANCELLABLE.includes(o.status)) btns = `<button data-a="orderCancel" data-id="${esc(o.id)}">Cancel</button>`;
+  return `<div class="row"><div><b>${esc(o.shopName)}</b> &mdash; ${lines}<br><small class="mute">${money(o.total)} &middot; ${esc(o.status)}</small></div><div>${btns}</div></div>`;
+}
+
+function renderShopDetail(view) {
+  const s = S.shopDetail; const cart = S.cart;
+  const cartTotal = Object.entries(cart).reduce((sum, [id, qty]) => { const it = s.items.find(i => i.id === id); return sum + (it ? it.priceCents * qty : 0); }, 0);
+  view.innerHTML = `<div class="roomhead"><button data-a="shopDetailBack">&larr;</button><b>${esc(s.name)}</b></div>
+    <div class="list">${s.items.map(i => `<div class="row"><div><b>${esc(i.name)}</b>${i.desc ? `<br><small class="mute">${esc(i.desc)}</small>` : ''}</div><div>${money(i.priceCents)} <button data-a="cartAdd" data-id="${esc(i.id)}">+</button> ${cart[i.id] ? `<span>${cart[i.id]}</span> <button data-a="cartSub" data-id="${esc(i.id)}">-</button>` : ''}</div></div>`).join('') || '<p class="mute">This shop has no items yet.</p>'}</div>
+    <div class="moneybar"><span>Cart: ${money(cartTotal)}</span> <button data-a="checkoutUI" ${cartTotal ? '' : 'disabled'}>Checkout</button></div>`;
 }
 
 function renderRoom(id) {
@@ -144,9 +214,61 @@ const A = {
     });
   },
   logout: async () => { await act({ t: 'logout' }); location.reload(); },
+
+  verifyStartUI: () => {
+    modal('Verify your ID', '<input id="vname" placeholder="Full name as on your ID">', 'Verify', async () => {
+      const j = await act({ t: 'verify_start', name: $('#vname').value.trim() }); if (!j.ok) { alert(j.error); return false; }
+      S.verifyTier = j.verifyTier; renderTab(); return true;
+    });
+  },
+  shopSub: el => { S.shopSub = el.dataset.sub; renderTab(); },
+  shopSearch: async () => {
+    S.shopQuery = $('#shq').value.trim(); S.shopCategory = $('#shcat').value;
+    const j = await act({ t: 'shops_browse', q: S.shopQuery, category: S.shopCategory }); if (!j.ok) { alert(j.error); return; }
+    S.shopList = j.list; renderTab();
+  },
+  shopOpenDetail: async el => {
+    const j = await act({ t: 'shop_view', id: el.dataset.id }); if (!j.ok) { alert(j.error); return; }
+    S.shopDetail = j.shop; S.cart = {}; renderTab();
+  },
+  shopDetailBack: () => { S.shopDetail = null; S.cart = {}; renderTab(); },
+  cartAdd: el => { const id = el.dataset.id; S.cart[id] = (S.cart[id] || 0) + 1; renderTab(); },
+  cartSub: el => { const id = el.dataset.id; S.cart[id] = (S.cart[id] || 0) - 1; if (S.cart[id] <= 0) delete S.cart[id]; renderTab(); },
+  checkoutUI: () => {
+    const s = S.shopDetail; if (!s) return;
+    modal('Checkout', '<input id="chkpin" placeholder="PIN (if required)" type="password">', 'Place order', async () => {
+      const items = Object.entries(S.cart).map(([id, qty]) => ({ id, qty }));
+      const j = await act({ t: 'order_place', shop: s.id, items, pin: $('#chkpin').value }); if (!j.ok) { alert(j.error); return false; }
+      S.ordersAsBuyer.unshift(j.order); S.shopDetail = null; S.cart = {}; S.shopSub = 'orders'; toast('Order placed'); renderTab(); return true;
+    });
+  },
+  shopOpenUI: async () => {
+    const name = $('#shname').value.trim(); const category = $('#shcat2').value;
+    const j = await act({ t: 'shop_open', name, category }); if (!j.ok) { alert(j.error); return; }
+    S.myShop = j.shop; renderTab();
+  },
+  itemAddUI: async () => {
+    const name = $('#itname').value.trim(); const priceCents = Math.round(Number($('#itprice').value) * 100);
+    const j = await act({ t: 'item_add', name, priceCents }); if (!j.ok) { alert(j.error); return; }
+    S.myShop.items.push(j.item); renderTab();
+  },
+  itemRemoveUI: async el => {
+    const j = await act({ t: 'item_remove', id: el.dataset.id }); if (!j.ok) { alert(j.error); return; }
+    S.myShop.items = S.myShop.items.filter(i => i.id !== el.dataset.id); renderTab();
+  },
+  orderAdvance: async el => {
+    const j = await act({ t: 'order_status', id: el.dataset.id, status: el.dataset.status }); if (!j.ok) { alert(j.error); return; }
+    const i = S.ordersAsSeller.findIndex(o => o.id === j.order.id); if (i >= 0) S.ordersAsSeller[i] = j.order; renderTab();
+  },
+  orderCancel: async el => {
+    const j = await act({ t: 'order_status', id: el.dataset.id, status: 'cancelled' }); if (!j.ok) { alert(j.error); return; }
+    const i = S.ordersAsBuyer.findIndex(o => o.id === j.order.id); if (i >= 0) S.ordersAsBuyer[i] = j.order; renderTab();
+  },
 };
 
 document.addEventListener('click', e => {
+  const tabEl = e.target.closest('[data-tab]');
+  if (tabEl) { A.tab(tabEl); return; }
   const el = e.target.closest('[data-a]'); if (!el) return;
   const fn = A[el.dataset.a]; if (fn) fn(el);
 });

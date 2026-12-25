@@ -45,11 +45,11 @@ function hit(key, n, ms) {
 function loadDb() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); }
   catch {
-    return { users: {}, rooms: {}, friends: {}, pending: [], blocks: {}, follows: {}, ledger: {} };
+    return { users: {}, rooms: {}, friends: {}, pending: [], blocks: {}, follows: {}, ledger: {}, shops: {}, orders: {} };
   }
 }
 const db = loadDb();
-for (const k of ['users', 'rooms', 'friends', 'pending', 'blocks', 'follows', 'ledger']) if (db[k] === undefined) db[k] = (k === 'pending') ? [] : {};
+for (const k of ['users', 'rooms', 'friends', 'pending', 'blocks', 'follows', 'ledger', 'shops', 'orders']) if (db[k] === undefined) db[k] = (k === 'pending') ? [] : {};
 let saveTimer = null;
 function save() { clearTimeout(saveTimer); saveTimer = setTimeout(() => { try { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch {} }, 150); }
 // Anything that moves money is written to disk immediately, not on the small debounce above - a transfer a
@@ -122,6 +122,10 @@ function pay(u, b, to, cents, ref, from = A(u)) {
   return true;
 }
 function pushBalance(...ns) { ns.forEach(n => { if (getUser(n)) push(n, { t: 'balance', balance: bank.balance(A(n)) }); }); }
+// An escrow account holds money for one specific order/ride between its creation and its resolution -
+// never routed through anyone's personal wallet in between, so "the merchant never actually got paid before
+// delivering" and "a cancelled order's money came from nowhere" are both structurally impossible.
+function escrowAcct(kind, orderId) { return 'escrow:' + kind + ':' + orderId; }
 
 // ---------- audit log (append-only, in memory + a rolling file; never user-facing) ----------
 const AUDIT_FILE = path.join(DIR, 'audit.log');
@@ -177,10 +181,31 @@ function post(roomId, from, text, extra = {}) {
 const streams = new Map(); // username -> Set<res>
 function push(name, ev) { for (const r of streams.get(name) || []) { try { r.write(`data: ${JSON.stringify(ev)}\n\n`); } catch {} } }
 
+// ---------- shops & escrowed orders ----------
+const ORDER_FORWARD = { placed: ['accepted', 'rejected', 'cancelled'], accepted: ['preparing', 'cancelled'], preparing: ['ready', 'cancelled'], ready: ['out_for_delivery', 'completed'], out_for_delivery: ['completed'] };
+const ORDER_CANCELLABLE_BY_BUYER = ['placed', 'accepted', 'preparing'];
+const SHOP_CATEGORIES = ['food', 'grocery', 'retail', 'other'];
+function shopView(s, viewer) {
+  return { id: s.id, owner: s.owner, name: s.name, category: s.category, items: s.items, suspended: s.suspended, isOwner: viewer === s.owner };
+}
+function ordersFor(u) {
+  const asBuyer = Object.values(db.orders).filter(o => o.buyer === u).sort((a, b) => b.ts - a.ts);
+  const asSeller = Object.values(db.orders).filter(o => o.shopOwner === u).sort((a, b) => b.ts - a.ts);
+  return { asBuyer, asSeller };
+}
+function pushOrder(o) { push(o.buyer, { t: 'order', order: o }); push(o.shopOwner, { t: 'order', order: o }); }
+function applyOrderStatus(u, o, next) {
+  if (!(ORDER_FORWARD[o.status] || []).includes(next)) throw new Error('That status change is not allowed');
+  if (next === 'rejected' || next === 'cancelled') { bank.transfer(escrowAcct('order', o.id), A(o.buyer), o.total, 'order ' + next); pushBalance(o.buyer); }
+  if (next === 'completed') { bank.transfer(escrowAcct('order', o.id), A(o.shopOwner), o.total, 'order payout'); pushBalance(o.shopOwner); }
+  o.status = next; o.history.push({ status: next, ts: Date.now() }); saveSync(); pushOrder(o);
+}
+
 function initPayload(u) {
   const rooms = {}; for (const r of Object.values(db.rooms)) if (r.members.includes(u)) rooms[r.id] = roomView(r, u);
   const usr = getUser(u);
-  return { t: 'init', me: u, rooms, balance: bank.balance(A(u)), hasPin: !!usr.pin, ...socialState(u) };
+  const myShop = Object.values(db.shops).find(s => s.owner === u);
+  return { t: 'init', me: u, rooms, balance: bank.balance(A(u)), hasPin: !!usr.pin, verifyTier: usr.verifyTier || 0, myShop: myShop ? shopView(myShop, u) : null, orders: ordersFor(u), ...socialState(u) };
 }
 
 // ---------- action handlers ----------
@@ -193,7 +218,7 @@ const ACTIONS = {
     if (pw.length < 8) throw new Error('Password must be at least 8 characters');
     if (!hit('register', 100, 60 * 60e3)) throw new Error('Too many sign-ups right now, try again later');
     const key = name.toLowerCase();
-    db.users[key] = { username: name, pass: hashPassword(pw), created: Date.now(), bio: '', photo: null, pin: null };
+    db.users[key] = { username: name, pass: hashPassword(pw), created: Date.now(), bio: '', photo: null, pin: null, verifyTier: 0 };
     if (WELCOME_BONUS) bank.credit(A(key), WELCOME_BONUS, 'demo welcome bonus');
     saveSync(); audit('register', { user: key });
     sendSid(startSession(key, meta));
@@ -298,6 +323,74 @@ const ACTIONS = {
     const name = String(b.who || u).toLowerCase(); const usr = getUser(name); if (!usr) throw new Error('No such user');
     return { username: usr.username, bio: usr.bio || '', areFriends: areFriends(u, name) };
   },
+
+  // --- KYC: a demo-mode instant verification tier, gating rides/shops/driving/big orders. A real
+  // deployment would check this against Home Affairs/a live ID-verification provider; this sandbox has no
+  // reachable provider to call, so it honestly just records that the user went through the (trivial) flow,
+  // the same documented limitation as every other "would call a real provider" feature in this project. ---
+  verify_start(u, b) {
+    const name = clean(b.name, 80).trim(); if (!name) throw new Error('Enter the name on your ID');
+    const usr = getUser(u); usr.verifyTier = 1; save(); audit('verify', { user: u });
+    return { ok: true, verifyTier: 1 };
+  },
+
+  // --- shops (Phase 3) ---
+  shop_open(u, b) {
+    if ((getUser(u).verifyTier || 0) < 1) throw new Error('Verify your ID first to open a shop');
+    if (Object.values(db.shops).some(s => s.owner === u)) throw new Error('You already have a shop');
+    const name = clean(b.name, 60).trim(); if (!name) throw new Error('Enter a shop name');
+    const category = SHOP_CATEGORIES.includes(b.category) ? b.category : 'other';
+    const s = { id: id(), owner: u, name, category, items: [], suspended: false, created: Date.now() };
+    db.shops[s.id] = s; save(); return { ok: true, shop: shopView(s, u) };
+  },
+  shop_mine(u) {
+    const s = Object.values(db.shops).find(x => x.owner === u); return { ok: true, shop: s ? shopView(s, u) : null };
+  },
+  item_add(u, b) {
+    const s = Object.values(db.shops).find(x => x.owner === u); if (!s) throw new Error('Open a shop first');
+    const name = clean(b.name, 80).trim(); if (!name) throw new Error('Enter an item name');
+    const priceCents = Math.round(Number(b.priceCents)); if (!Number.isFinite(priceCents) || priceCents <= 0) throw new Error('Enter a valid price');
+    if (s.items.length >= 100) throw new Error('This shop already has the maximum number of items');
+    const it = { id: id(), name, priceCents, desc: clean(b.desc, 300) };
+    s.items.push(it); save(); return { ok: true, item: it };
+  },
+  item_remove(u, b) {
+    const s = Object.values(db.shops).find(x => x.owner === u); if (!s) throw new Error('No such shop');
+    s.items = s.items.filter(i => i.id !== b.id); save(); return { ok: true };
+  },
+  shops_browse(u, b) {
+    const q = clean(b.q, 60).toLowerCase().trim(); const cat = SHOP_CATEGORIES.includes(b.category) ? b.category : null;
+    const list = Object.values(db.shops).filter(s => !s.suspended && (!q || s.name.toLowerCase().includes(q)) && (!cat || s.category === cat)).map(s => shopView(s, u));
+    return { ok: true, list };
+  },
+  shop_view(u, b) {
+    const s = db.shops[String(b.id || '')]; if (!s || (s.suspended && s.owner !== u)) throw new Error('No such shop'); return { ok: true, shop: shopView(s, u) };
+  },
+  order_place(u, b) {
+    if ((getUser(u).verifyTier || 0) < 1) throw new Error('Verify your ID first to order');
+    const s = db.shops[String(b.shop || '')]; if (!s || s.suspended) throw new Error('No such shop');
+    if (s.owner === u) throw new Error('You cannot order from your own shop');
+    const cart = Array.isArray(b.items) ? b.items : [];
+    const lines = cart.map(c => { const it = s.items.find(i => i.id === c.id); if (!it) throw new Error('Item no longer available'); const qty = Math.max(1, Math.min(20, Math.round(Number(c.qty) || 1))); return { id: it.id, name: it.name, priceCents: it.priceCents, qty }; });
+    if (!lines.length) throw new Error('Your cart is empty');
+    const total = lines.reduce((sum, l) => sum + l.priceCents * l.qty, 0);
+    const orderId = id();
+    pay(u, b, escrowAcct('order', orderId), total, 'order #' + orderId.slice(0, 6));
+    const o = { id: orderId, buyer: u, shopOwner: s.owner, shopName: s.name, lines, total, status: 'placed', ts: Date.now(), history: [{ status: 'placed', ts: Date.now() }] };
+    db.orders[orderId] = o; save(); pushBalance(u); pushOrder(o);
+    return { ok: true, order: o };
+  },
+  order_status(u, b) {
+    const o = db.orders[String(b.id || '')]; if (!o) throw new Error('No such order');
+    const next = String(b.status || '');
+    if (o.shopOwner === u) { applyOrderStatus(u, o, next); return { ok: true, order: o }; }
+    if (o.buyer === u) {
+      if (next !== 'cancelled' || !ORDER_CANCELLABLE_BY_BUYER.includes(o.status)) throw new Error('You cannot cancel this order now');
+      applyOrderStatus(u, o, 'cancelled'); return { ok: true, order: o };
+    }
+    throw new Error('Not your order');
+  },
+  orders_mine(u) { return { ok: true, ...ordersFor(u) }; },
 };
 
 // ---------- HTTP ----------
