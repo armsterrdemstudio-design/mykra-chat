@@ -6,6 +6,7 @@ const S = {
   me: null, mode: 'login', tab: 'chats', rooms: {}, cur: null, friends: [], incoming: [], outgoing: [], balance: 0, hasPin: false,
   verifyTier: 0, myShop: null, ordersAsBuyer: [], ordersAsSeller: [],
   shopSub: 'browse', shopList: [], shopDetail: null, cart: {}, shopQuery: '', shopCategory: '',
+  driverOnline: false, ridesAsRider: [], ridesAsDriver: [], ridesAvailable: [], rideSub: 'request',
 };
 
 async function act(body) {
@@ -30,6 +31,7 @@ function handleEvent(d) {
     S.rooms = d.rooms; S.friends = d.friends; S.incoming = d.incoming; S.outgoing = d.outgoing; S.balance = d.balance; S.hasPin = d.hasPin;
     S.verifyTier = d.verifyTier || 0; S.myShop = d.myShop || null;
     S.ordersAsBuyer = (d.orders && d.orders.asBuyer) || []; S.ordersAsSeller = (d.orders && d.orders.asSeller) || [];
+    S.driverOnline = !!d.driverOnline; S.ridesAsRider = (d.rides && d.rides.asRider) || []; S.ridesAsDriver = (d.rides && d.rides.asDriver) || [];
     renderTab();
   } else if (d.t === 'room') {
     S.rooms[d.room.id] = d.room; renderTab();
@@ -45,6 +47,15 @@ function handleEvent(d) {
     if (d.order.buyer === S.me) upd(S.ordersAsBuyer);
     if (d.order.shopOwner === S.me) upd(S.ordersAsSeller);
     if (S.tab === 'shops' && !S.cur) renderTab();
+  } else if (d.t === 'ride') {
+    const upd = list => { const i = list.findIndex(r => r.id === d.ride.id); if (i >= 0) list[i] = d.ride; else list.unshift(d.ride); };
+    if (d.ride.rider === S.me) upd(S.ridesAsRider);
+    if (d.ride.driver === S.me) upd(S.ridesAsDriver);
+    if (['matched', 'cancelled'].includes(d.ride.status)) S.ridesAvailable = S.ridesAvailable.filter(r => r.id !== d.ride.id);
+    if (S.tab === 'rides' && !S.cur) renderTab();
+  } else if (d.t === 'ride_available') {
+    if (!S.ridesAvailable.some(r => r.id === d.ride.id)) S.ridesAvailable.unshift(d.ride);
+    if (S.tab === 'rides' && !S.cur && S.rideSub === 'drive') renderTab();
   }
 }
 
@@ -66,6 +77,8 @@ function renderTab() {
       </div>`;
   } else if (S.tab === 'shops') {
     renderShops(view);
+  } else if (S.tab === 'rides') {
+    renderRides(view);
   }
 }
 
@@ -128,6 +141,46 @@ function renderShopDetail(view) {
     <div class="moneybar"><span>Cart: ${money(cartTotal)}</span> <button data-a="checkoutUI" ${cartTotal ? '' : 'disabled'}>Checkout</button></div>`;
 }
 
+const RIDE_NEXT = { matched: ['arrived', 'cancelled'], arrived: ['in_progress', 'cancelled'], in_progress: ['completed'] };
+const RIDE_CANCELLABLE = ['requested', 'matched'];
+
+function rideRowHTML(r, asDriver) {
+  let btns = '';
+  if (asDriver) btns = (RIDE_NEXT[r.status] || []).filter(n => n !== 'cancelled').map(n => `<button data-a="rideAdvance" data-id="${esc(r.id)}" data-status="${n}">${n.replace(/_/g, ' ')}</button>`).join('');
+  else if (RIDE_CANCELLABLE.includes(r.status)) btns = `<button data-a="rideCancel" data-id="${esc(r.id)}">Cancel</button>`;
+  return `<div class="row"><div><b>${esc(r.pickup)} &rarr; ${esc(r.dropoff)}</b><br><small class="mute">${r.km}km &middot; ${money(r.fare)} &middot; ${esc(r.status)}${r.driver ? ' &middot; driver: @' + esc(r.driver) : ''}</small></div><div>${btns}</div></div>`;
+}
+
+function renderRides(view) {
+  if (!S.verifyTier) {
+    view.innerHTML = `<div class="profilebox"><h3>Verify your ID to use rides</h3>
+      <p class="mute">Requesting a ride or driving requires a quick one-time ID verification.</p>
+      <button data-a="verifyStartUI">Verify my ID</button></div>`;
+    return;
+  }
+  const subs = `<div class="toolbar">
+    <button data-a="rideSub" data-sub="request" class="${S.rideSub === 'request' ? 'on' : ''}">Request</button>
+    <button data-a="rideSub" data-sub="drive" class="${S.rideSub === 'drive' ? 'on' : ''}">Drive</button>
+  </div>`;
+  const activeRide = S.ridesAsRider.find(r => ['requested', 'matched', 'arrived', 'in_progress'].includes(r.status));
+  if (S.rideSub === 'request') {
+    const history = S.ridesAsRider.map(r => rideRowHTML(r, false)).join('') || '<p class="mute">No rides yet.</p>';
+    view.innerHTML = subs + (activeRide ? `<h3>Your current ride</h3><div class="list">${rideRowHTML(activeRide, false)}</div>` : `<div class="profilebox">
+      <input id="rpickup" placeholder="Pickup"><input id="rdropoff" placeholder="Dropoff"><input id="rkm" placeholder="Distance (km)" type="number" step="0.1">
+      <p class="mute" id="rfare"></p>
+      <button data-a="rideRequestUI">Request ride</button></div>`) +
+      `<h3>History</h3><div class="list">${history}</div>`;
+    if (!activeRide) {
+      const km = $('#rkm'); if (km) km.oninput = () => { const v = Number(km.value); $('#rfare').textContent = v > 0 ? 'Estimated fare: ' + money(1500 + 800 * v) : ''; };
+    }
+  } else {
+    const myActive = S.ridesAsDriver.find(r => ['matched', 'arrived', 'in_progress'].includes(r.status));
+    const availableRows = S.ridesAvailable.map(r => `<div class="row"><div><b>${esc(r.pickup)} &rarr; ${esc(r.dropoff)}</b><br><small class="mute">${r.km}km &middot; ${money(r.fare)}</small></div><button data-a="rideAccept" data-id="${esc(r.id)}">Accept</button></div>`).join('') || '<p class="mute">No ride requests waiting.</p>';
+    view.innerHTML = subs + `<div class="toolbar"><button data-a="driverToggle">${S.driverOnline ? 'Go offline' : 'Go online'}</button> <span class="mute">${S.driverOnline ? 'Online' : 'Offline'}</span></div>` +
+      (myActive ? `<h3>Your current trip</h3><div class="list">${rideRowHTML(myActive, true)}</div>` : (S.driverOnline ? `<h3>Available ride requests</h3><div class="list">${availableRows}</div>` : '<p class="mute">Go online to see ride requests.</p>'));
+  }
+}
+
 function renderRoom(id) {
   const r = S.rooms[id]; if (!r) { S.cur = null; return renderTab(); }
   const view = $('#view');
@@ -153,6 +206,11 @@ function appendMsg(m) {
   div.innerHTML = `<b>@${esc(m.from)}</b> ${esc(m.text)}`;
   log.appendChild(div); log.scrollTop = log.scrollHeight;
 }
+
+// Several actions (order_place, ride_request) push an SSE event to the acting user before the HTTP
+// response returns, so the SSE handler can beat the fetch() response and already insert the record; an
+// unconditional unshift here would then double it up. Upsert by id instead, from both code paths.
+function upsertById(list, item) { const i = list.findIndex(x => x.id === item.id); if (i >= 0) list[i] = item; else list.unshift(item); }
 
 function toast(msg) {
   const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg;
@@ -239,7 +297,7 @@ const A = {
     modal('Checkout', '<input id="chkpin" placeholder="PIN (if required)" type="password">', 'Place order', async () => {
       const items = Object.entries(S.cart).map(([id, qty]) => ({ id, qty }));
       const j = await act({ t: 'order_place', shop: s.id, items, pin: $('#chkpin').value }); if (!j.ok) { alert(j.error); return false; }
-      S.ordersAsBuyer.unshift(j.order); S.shopDetail = null; S.cart = {}; S.shopSub = 'orders'; toast('Order placed'); renderTab(); return true;
+      upsertById(S.ordersAsBuyer, j.order); S.shopDetail = null; S.cart = {}; S.shopSub = 'orders'; toast('Order placed'); renderTab(); return true;
     });
   },
   shopOpenUI: async () => {
@@ -263,6 +321,33 @@ const A = {
   orderCancel: async el => {
     const j = await act({ t: 'order_status', id: el.dataset.id, status: 'cancelled' }); if (!j.ok) { alert(j.error); return; }
     const i = S.ordersAsBuyer.findIndex(o => o.id === j.order.id); if (i >= 0) S.ordersAsBuyer[i] = j.order; renderTab();
+  },
+
+  rideSub: el => { S.rideSub = el.dataset.sub; renderTab(); },
+  rideRequestUI: async () => {
+    const pickup = $('#rpickup').value.trim(); const dropoff = $('#rdropoff').value.trim(); const km = Number($('#rkm').value);
+    const j = await act({ t: 'ride_request', pickup, dropoff, km }); if (!j.ok) { alert(j.error); return; }
+    upsertById(S.ridesAsRider, j.ride); toast('Ride requested'); renderTab();
+  },
+  rideCancel: async el => {
+    const j = await act({ t: 'ride_status', id: el.dataset.id, status: 'cancelled' }); if (!j.ok) { alert(j.error); return; }
+    const i = S.ridesAsRider.findIndex(r => r.id === j.ride.id); if (i >= 0) S.ridesAsRider[i] = j.ride; renderTab();
+  },
+  driverToggle: async () => {
+    const j = await act({ t: 'driver_toggle' }); if (!j.ok) { alert(j.error); return; }
+    S.driverOnline = j.driverOnline;
+    if (S.driverOnline) { const av = await act({ t: 'rides_available' }); if (av.ok) S.ridesAvailable = av.list; }
+    renderTab();
+  },
+  rideAccept: async el => {
+    const j = await act({ t: 'ride_accept', id: el.dataset.id }); if (!j.ok) { alert(j.error); return; }
+    S.ridesAvailable = S.ridesAvailable.filter(r => r.id !== j.ride.id);
+    const i = S.ridesAsDriver.findIndex(r => r.id === j.ride.id); if (i >= 0) S.ridesAsDriver[i] = j.ride; else S.ridesAsDriver.unshift(j.ride);
+    renderTab();
+  },
+  rideAdvance: async el => {
+    const j = await act({ t: 'ride_status', id: el.dataset.id, status: el.dataset.status }); if (!j.ok) { alert(j.error); return; }
+    const i = S.ridesAsDriver.findIndex(r => r.id === j.ride.id); if (i >= 0) S.ridesAsDriver[i] = j.ride; renderTab();
   },
 };
 

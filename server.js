@@ -45,11 +45,11 @@ function hit(key, n, ms) {
 function loadDb() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); }
   catch {
-    return { users: {}, rooms: {}, friends: {}, pending: [], blocks: {}, follows: {}, ledger: {}, shops: {}, orders: {} };
+    return { users: {}, rooms: {}, friends: {}, pending: [], blocks: {}, follows: {}, ledger: {}, shops: {}, orders: {}, rides: {} };
   }
 }
 const db = loadDb();
-for (const k of ['users', 'rooms', 'friends', 'pending', 'blocks', 'follows', 'ledger', 'shops', 'orders']) if (db[k] === undefined) db[k] = (k === 'pending') ? [] : {};
+for (const k of ['users', 'rooms', 'friends', 'pending', 'blocks', 'follows', 'ledger', 'shops', 'orders', 'rides']) if (db[k] === undefined) db[k] = (k === 'pending') ? [] : {};
 let saveTimer = null;
 function save() { clearTimeout(saveTimer); saveTimer = setTimeout(() => { try { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch {} }, 150); }
 // Anything that moves money is written to disk immediately, not on the small debounce above - a transfer a
@@ -201,11 +201,41 @@ function applyOrderStatus(u, o, next) {
   o.status = next; o.history.push({ status: next, ts: Date.now() }); saveSync(); pushOrder(o);
 }
 
+// ---------- rides ----------
+// No real routing/geocoding is reachable from this sandbox (the outbound network allowlist is package
+// registries only), so fare is honestly estimated from a rider-supplied straight-line distance rather than
+// pretending to call a maps API. Real maps/road-aware routing is a separate, later wishlist item.
+const BASE_FARE_CENTS = 1500, PER_KM_CENTS = 800;
+const RIDE_FORWARD = { matched: ['arrived', 'cancelled'], arrived: ['in_progress', 'cancelled'], in_progress: ['completed'] };
+const RIDE_CANCELLABLE_BY_RIDER = ['requested', 'matched'];
+function estimateFare(km) { return Math.round(BASE_FARE_CENTS + PER_KM_CENTS * km); }
+function rideView(r) { return r; }
+function ridesFor(u) {
+  const asRider = Object.values(db.rides).filter(r => r.rider === u).sort((a, b) => b.ts - a.ts);
+  const asDriver = Object.values(db.rides).filter(r => r.driver === u).sort((a, b) => b.ts - a.ts);
+  return { asRider, asDriver };
+}
+function pushRide(r) { push(r.rider, { t: 'ride', ride: rideView(r) }); if (r.driver) push(r.driver, { t: 'ride', ride: rideView(r) }); }
+function broadcastRideRequest(r) {
+  for (const usr of Object.values(db.users)) if (usr.driverOnline && !usr.activeRide && usr.username.toLowerCase() !== r.rider) push(usr.username.toLowerCase(), { t: 'ride_available', ride: rideView(r) });
+}
+function applyRideStatus(u, r, next) {
+  if (!(RIDE_FORWARD[r.status] || []).includes(next)) throw new Error('That status change is not allowed');
+  if (next === 'cancelled') { bank.transfer(escrowAcct('ride', r.id), A(r.rider), r.fare, 'ride cancelled'); pushBalance(r.rider); getUser(r.driver).activeRide = null; }
+  if (next === 'completed') { bank.transfer(escrowAcct('ride', r.id), A(r.driver), r.fare, 'ride fare payout'); pushBalance(r.driver); getUser(r.driver).activeRide = null; }
+  r.status = next; r.history.push({ status: next, ts: Date.now() }); saveSync(); pushRide(r);
+}
+
 function initPayload(u) {
   const rooms = {}; for (const r of Object.values(db.rooms)) if (r.members.includes(u)) rooms[r.id] = roomView(r, u);
   const usr = getUser(u);
   const myShop = Object.values(db.shops).find(s => s.owner === u);
-  return { t: 'init', me: u, rooms, balance: bank.balance(A(u)), hasPin: !!usr.pin, verifyTier: usr.verifyTier || 0, myShop: myShop ? shopView(myShop, u) : null, orders: ordersFor(u), ...socialState(u) };
+  return {
+    t: 'init', me: u, rooms, balance: bank.balance(A(u)), hasPin: !!usr.pin, verifyTier: usr.verifyTier || 0,
+    myShop: myShop ? shopView(myShop, u) : null, orders: ordersFor(u),
+    driverOnline: !!usr.driverOnline, rides: ridesFor(u),
+    ...socialState(u),
+  };
 }
 
 // ---------- action handlers ----------
@@ -218,7 +248,7 @@ const ACTIONS = {
     if (pw.length < 8) throw new Error('Password must be at least 8 characters');
     if (!hit('register', 100, 60 * 60e3)) throw new Error('Too many sign-ups right now, try again later');
     const key = name.toLowerCase();
-    db.users[key] = { username: name, pass: hashPassword(pw), created: Date.now(), bio: '', photo: null, pin: null, verifyTier: 0 };
+    db.users[key] = { username: name, pass: hashPassword(pw), created: Date.now(), bio: '', photo: null, pin: null, verifyTier: 0, driverOnline: false, activeRide: null };
     if (WELCOME_BONUS) bank.credit(A(key), WELCOME_BONUS, 'demo welcome bonus');
     saveSync(); audit('register', { user: key });
     sendSid(startSession(key, meta));
@@ -391,6 +421,53 @@ const ACTIONS = {
     throw new Error('Not your order');
   },
   orders_mine(u) { return { ok: true, ...ordersFor(u) }; },
+
+  // --- rides (Phase 3b) ---
+  driver_toggle(u, b) {
+    if ((getUser(u).verifyTier || 0) < 1) throw new Error('Verify your ID first to drive');
+    const usr = getUser(u);
+    if (!usr.driverOnline && usr.activeRide) throw new Error('You already have an active ride');
+    usr.driverOnline = !usr.driverOnline; save(); return { ok: true, driverOnline: usr.driverOnline };
+  },
+  ride_request(u, b) {
+    if ((getUser(u).verifyTier || 0) < 1) throw new Error('Verify your ID first to request a ride');
+    if (Object.values(db.rides).some(r => r.rider === u && ['requested', 'matched', 'arrived', 'in_progress'].includes(r.status))) throw new Error('You already have an active ride');
+    const pickup = clean(b.pickup, 120).trim(); const dropoff = clean(b.dropoff, 120).trim();
+    if (!pickup || !dropoff) throw new Error('Enter a pickup and a dropoff');
+    const km = Number(b.km); if (!Number.isFinite(km) || km <= 0 || km > 500) throw new Error('Enter a valid distance in km');
+    const fare = estimateFare(km);
+    const rideId = id();
+    pay(u, b, escrowAcct('ride', rideId), fare, 'ride #' + rideId.slice(0, 6));
+    const r = { id: rideId, rider: u, driver: null, pickup, dropoff, km, fare, status: 'requested', ts: Date.now(), history: [{ status: 'requested', ts: Date.now() }] };
+    db.rides[rideId] = r; save(); pushBalance(u); pushRide(r); broadcastRideRequest(r);
+    return { ok: true, ride: r };
+  },
+  rides_available(u) {
+    const usr = getUser(u); if (!usr.driverOnline) return { ok: true, list: [] };
+    const list = Object.values(db.rides).filter(r => r.status === 'requested' && r.rider !== u).sort((a, b) => b.ts - a.ts);
+    return { ok: true, list };
+  },
+  ride_accept(u, b) {
+    const usr = getUser(u); if (!usr.driverOnline) throw new Error('Go online to accept rides');
+    if (usr.activeRide) throw new Error('You already have an active ride');
+    const r = db.rides[String(b.id || '')]; if (!r || r.status !== 'requested') throw new Error('That ride is no longer available');
+    if (r.rider === u) throw new Error('You cannot drive your own ride');
+    r.driver = u; r.status = 'matched'; r.history.push({ status: 'matched', ts: Date.now() });
+    usr.activeRide = r.id; save(); pushRide(r);
+    return { ok: true, ride: r };
+  },
+  ride_status(u, b) {
+    const r = db.rides[String(b.id || '')]; if (!r) throw new Error('No such ride');
+    const next = String(b.status || '');
+    if (r.driver === u) { applyRideStatus(u, r, next); return { ok: true, ride: r }; }
+    if (r.rider === u) {
+      if (next !== 'cancelled' || !RIDE_CANCELLABLE_BY_RIDER.includes(r.status)) throw new Error('You cannot cancel this ride now');
+      if (r.status === 'requested') { bank.transfer(escrowAcct('ride', r.id), A(r.rider), r.fare, 'ride cancelled'); pushBalance(r.rider); r.status = 'cancelled'; r.history.push({ status: 'cancelled', ts: Date.now() }); saveSync(); pushRide(r); return { ok: true, ride: r }; }
+      applyRideStatus(u, r, 'cancelled'); return { ok: true, ride: r };
+    }
+    throw new Error('Not your ride');
+  },
+  rides_mine(u) { return { ok: true, ...ridesFor(u) }; },
 };
 
 // ---------- HTTP ----------
