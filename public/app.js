@@ -7,6 +7,7 @@ const S = {
   verifyTier: 0, myShop: null, ordersAsBuyer: [], ordersAsSeller: [],
   shopSub: 'browse', shopList: [], shopDetail: null, cart: {}, shopQuery: '', shopCategory: '',
   driverOnline: false, ridesAsRider: [], ridesAsDriver: [], ridesAvailable: [], rideSub: 'request',
+  stickerCatalog: null,
 };
 
 async function act(body) {
@@ -186,7 +187,7 @@ function renderRoom(id) {
   const view = $('#view');
   view.innerHTML = `<div class="roomhead"><button data-a="back">&larr;</button><b>${esc(r.name || r.kind)}</b></div>
     <div class="log" id="log"></div>
-    <div class="moneybar"><button data-a="sendMoneyUI">Send money</button></div>
+    <div class="moneybar"><button data-a="sendMoneyUI">Send money</button> <button data-a="stickerPickerUI">Stickers</button></div>
     <form class="composer" id="composer"><input id="msgbox" placeholder="Message" autocomplete="off"><button>Send</button></form>`;
   act({ t: 'history', room: id }).then(j => { if (j.ok) j.list.forEach(appendMsg); });
 }
@@ -203,6 +204,11 @@ function appendMsg(m) {
   if (m.type === 'transfer') { log.insertAdjacentHTML('beforeend', cardHTML(m)); log.scrollTop = log.scrollHeight; return; }
   div.className = 'bub ' + (m.from === 'system' ? 'sys' : mine ? 'out' : 'in');
   if (m.from === 'system') { div.innerHTML = `<i>${esc(m.text)}</i>`; log.appendChild(div); log.scrollTop = log.scrollHeight; return; }
+  if (m.type === 'sticker') {
+    const stk = (S.stickerCatalog || []).find(s => s.id === m.stickerId);
+    div.innerHTML = `<b>@${esc(m.from)}</b><div class="sticker">${stk ? esc(stk.emoji) : '❔'}</div>`;
+    log.appendChild(div); log.scrollTop = log.scrollHeight; return;
+  }
   div.innerHTML = `<b>@${esc(m.from)}</b> ${esc(m.text)}`;
   log.appendChild(div); log.scrollTop = log.scrollHeight;
 }
@@ -344,6 +350,20 @@ const A = {
     S.ridesAvailable = S.ridesAvailable.filter(r => r.id !== j.ride.id);
     const i = S.ridesAsDriver.findIndex(r => r.id === j.ride.id); if (i >= 0) S.ridesAsDriver[i] = j.ride; else S.ridesAsDriver.unshift(j.ride);
     renderTab();
+  },
+  stickerPickerUI: async () => {
+    if (!S.stickerCatalog) { const j = await act({ t: 'stickers_list' }); if (j.ok) S.stickerCatalog = j.list; }
+    const wrap = document.createElement('div'); wrap.className = 'modal';
+    wrap.innerHTML = `<div class="modalbox"><h3>Stickers</h3><div class="mb stickerpicker">${(S.stickerCatalog || []).map(s => `<button class="stickerpick" data-id="${esc(s.id)}" title="${esc(s.label)}">${esc(s.emoji)}</button>`).join('')}</div><div class="mbtns"><button data-x="cancel">Cancel</button></div></div>`;
+    document.body.appendChild(wrap);
+    wrap.querySelector('[data-x="cancel"]').onclick = () => wrap.remove();
+    wrap.querySelectorAll('.stickerpick').forEach(btn => btn.onclick = async () => {
+      // don't appendMsg here: post() echoes the message back to the sender over SSE too (same as the
+      // text composer below, which also doesn't append locally) - appending here as well would double it.
+      const j = await act({ t: 'msg_sticker', room: S.cur, stickerId: btn.dataset.id });
+      if (!j.ok) { alert(j.error); return; }
+      wrap.remove();
+    });
   },
   rideAdvance: async el => {
     const j = await act({ t: 'ride_status', id: el.dataset.id, status: el.dataset.status }); if (!j.ok) { alert(j.error); return; }

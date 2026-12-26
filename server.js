@@ -147,6 +147,20 @@ function socialState(u) {
 }
 function pushSocial(...ns) { ns.forEach(n => push(n, { t: 'social', ...socialState(n) })); }
 
+// ---------- stickers (Phase 4a) ----------
+// A real GIF search (Giphy etc.) needs a reachable third-party API, which this sandbox's outbound
+// network allowlist (package registries only) cannot reach - rather than fake that, this ships a small,
+// honest, built-in sticker pack (emoji-based, no network call) instead of pretending to search the web.
+const STICKERS = [
+  { id: 'laugh', emoji: '😂', label: 'Laughing' }, { id: 'love', emoji: '😍', label: 'Heart eyes' },
+  { id: 'thumbsup', emoji: '👍', label: 'Thumbs up' }, { id: 'fire', emoji: '🔥', label: 'Fire' },
+  { id: 'clap', emoji: '👏', label: 'Clap' }, { id: 'cry', emoji: '😭', label: 'Crying' },
+  { id: 'party', emoji: '🎉', label: 'Party' }, { id: 'shock', emoji: '😱', label: 'Shocked' },
+  { id: 'cool', emoji: '😎', label: 'Cool' }, { id: 'wave', emoji: '👋', label: 'Wave' },
+  { id: 'heart', emoji: '❤️', label: 'Red heart' }, { id: 'thinking', emoji: '🤔', label: 'Thinking' },
+];
+const STICKER_IDS = new Set(STICKERS.map(s => s.id));
+
 // ---------- rooms (chat) ----------
 function mkRoom(kind, owner, members, name) {
   const r = { id: id(), kind, owner, admins: kind === 'group' ? [owner] : [], members: [...new Set(members)], name: clean(name, 60), msgs: [], created: Date.now() };
@@ -333,6 +347,13 @@ const ACTIONS = {
     if (!hit('msg:' + u, 20, 10000)) throw new Error('Slow down a little');
     const text = clean(b.text, 4000).trim(); if (!text) throw new Error('Empty message');
     const m = post(r.id, u, text); return { ok: true, msg: m };
+  },
+  stickers_list() { return { ok: true, list: STICKERS }; },
+  msg_sticker(u, b) {
+    const r = roomFor(u, b.room);
+    if (!hit('msg:' + u, 20, 10000)) throw new Error('Slow down a little');
+    const stickerId = String(b.stickerId || ''); if (!STICKER_IDS.has(stickerId)) throw new Error('No such sticker');
+    const m = post(r.id, u, '', { type: 'sticker', stickerId }); return { ok: true, msg: m };
   },
 
   // --- wallet ---
