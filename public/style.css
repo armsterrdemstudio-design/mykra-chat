@@ -7,8 +7,8 @@ input, select, textarea { width: 100%; padding: 10px; margin: 6px 0; border: 1px
 button { background: var(--grad); color: #fff; border: none; border-radius: 10px; padding: 10px 14px; margin: 4px 2px; font-size: 14px; cursor: pointer; }
 button.on { outline: 2px solid #6366f1; }
 .mute { color: var(--mute); font-size: 13px; }
-#tabs { display: flex; gap: 6px; margin-bottom: 10px; }
-#tabs button { flex: 1; background: var(--card); color: var(--ink); border: 1px solid var(--line); }
+#tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+#tabs button { flex: 1 1 30%; background: var(--card); color: var(--ink); border: 1px solid var(--line); font-size: 12px; padding: 8px 6px; }
 #tabs button.on { background: var(--grad); color: #fff; }
 .row { display: flex; justify-content: space-between; align-items: center; padding: 10px; border-bottom: 1px solid var(--line); }
 .list { background: var(--card); border-radius: 12px; overflow: hidden; }
@@ -30,3 +30,5 @@ button.on { outline: 2px solid #6366f1; }
 .stickerpicker { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
 .stickerpick { font-size: 28px; background: none; padding: 8px; border-radius: 10px; }
 .stickerpick:hover { background: var(--line); }
+.statuschip { display: inline-block; color: #fff; padding: 6px 10px; border-radius: 10px; font-size: 13px; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: none; cursor: pointer; margin: 2px; }
+.statuschipbig { display: block; max-width: none; white-space: normal; font-size: 18px; padding: 24px; text-align: center; border-radius: 14px; }

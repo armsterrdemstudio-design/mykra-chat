@@ -8,6 +8,7 @@ const S = {
   shopSub: 'browse', shopList: [], shopDetail: null, cart: {}, shopQuery: '', shopCategory: '',
   driverOnline: false, ridesAsRider: [], ridesAsDriver: [], ridesAvailable: [], rideSub: 'request',
   stickerCatalog: null,
+  statusMine: [], statusFeed: [], statusViewing: null,
 };
 
 async function act(body) {
@@ -80,10 +81,40 @@ function renderTab() {
     renderShops(view);
   } else if (S.tab === 'rides') {
     renderRides(view);
+  } else if (S.tab === 'status') {
+    renderStatus(view);
   }
 }
 
 function money(c) { return 'R' + (c / 100).toFixed(2); }
+
+function timeAgo(ts) {
+  const mins = Math.floor((Date.now() - ts) / 60000);
+  if (mins < 1) return 'just now'; if (mins < 60) return mins + 'm ago';
+  const hrs = Math.floor(mins / 60); return hrs + 'h ago';
+}
+
+function renderStatus(view) {
+  view.innerHTML = `<div class="toolbar"><input id="stext" placeholder="What's on your mind?" maxlength="200">
+    <select id="scolor">${['#6366f1', '#ec4899', '#22c55e', '#f59e0b', '#0ea5e9', '#ef4444'].map(c => `<option value="${c}" style="background:${c};color:#fff">&nbsp;&nbsp;&nbsp;&nbsp;</option>`).join('')}</select>
+    <button data-a="statusPostUI">Post status</button></div>
+    <h3>My status</h3><div class="list" id="statusMineList"><p class="mute">Loading...</p></div>
+    <h3>Friends</h3><div class="list" id="statusFeedList"><p class="mute">Loading...</p></div>`;
+  Promise.all([act({ t: 'status_mine' }), act({ t: 'status_feed' })]).then(([mine, feed]) => {
+    if (mine.ok) { S.statusMine = mine.list; renderStatusMineList(); }
+    if (feed.ok) { S.statusFeed = feed.list; renderStatusFeedList(); }
+  });
+}
+
+function renderStatusMineList() {
+  const el = $('#statusMineList'); if (!el) return;
+  el.innerHTML = S.statusMine.length ? S.statusMine.map(s => `<div class="row"><div class="statuschip" style="background:${esc(s.color)}">${esc(s.text)}</div><div><small class="mute">${s.viewerCount} view${s.viewerCount === 1 ? '' : 's'} &middot; ${timeAgo(s.createdAt)}</small> <button data-a="statusDeleteUI" data-id="${esc(s.id)}">Delete</button></div></div>`).join('') : '<p class="mute">You have no active statuses. They disappear after 24 hours.</p>';
+}
+
+function renderStatusFeedList() {
+  const el = $('#statusFeedList'); if (!el) return;
+  el.innerHTML = S.statusFeed.length ? S.statusFeed.map(entry => `<div class="row"><b>@${esc(entry.owner)}</b><div>${entry.statuses.map(s => `<button class="statuschip" style="background:${esc(s.color)}" data-a="statusViewUI" data-id="${esc(s.id)}">${esc(s.text)}</button>`).join('')}</div></div>`).join('') : '<p class="mute">None of your friends have an active status right now.</p>';
+}
 
 function renderShops(view) {
   if (!S.verifyTier) {
@@ -350,6 +381,20 @@ const A = {
     S.ridesAvailable = S.ridesAvailable.filter(r => r.id !== j.ride.id);
     const i = S.ridesAsDriver.findIndex(r => r.id === j.ride.id); if (i >= 0) S.ridesAsDriver[i] = j.ride; else S.ridesAsDriver.unshift(j.ride);
     renderTab();
+  },
+  statusPostUI: async () => {
+    const text = $('#stext').value.trim(); const color = $('#scolor').value;
+    if (!text) { alert('Enter some text first'); return; }
+    const j = await act({ t: 'status_post', text, color }); if (!j.ok) { alert(j.error); return; }
+    S.statusMine.unshift(j.status); $('#stext').value = ''; renderStatusMineList(); toast('Status posted');
+  },
+  statusDeleteUI: async el => {
+    const j = await act({ t: 'status_delete', id: el.dataset.id }); if (!j.ok) { alert(j.error); return; }
+    S.statusMine = S.statusMine.filter(s => s.id !== el.dataset.id); renderStatusMineList();
+  },
+  statusViewUI: async el => {
+    const j = await act({ t: 'status_view', id: el.dataset.id }); if (!j.ok) { alert(j.error); return; }
+    modal('@' + j.status.owner + "'s status", `<div class="statuschip statuschipbig" style="background:${esc(j.status.color)}">${esc(j.status.text)}</div><p class="mute">${timeAgo(j.status.createdAt)}</p>`, 'Close', () => true);
   },
   stickerPickerUI: async () => {
     if (!S.stickerCatalog) { const j = await act({ t: 'stickers_list' }); if (j.ok) S.stickerCatalog = j.list; }

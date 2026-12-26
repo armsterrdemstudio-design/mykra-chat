@@ -45,11 +45,11 @@ function hit(key, n, ms) {
 function loadDb() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); }
   catch {
-    return { users: {}, rooms: {}, friends: {}, pending: [], blocks: {}, follows: {}, ledger: {}, shops: {}, orders: {}, rides: {} };
+    return { users: {}, rooms: {}, friends: {}, pending: [], blocks: {}, follows: {}, ledger: {}, shops: {}, orders: {}, rides: {}, statuses: {} };
   }
 }
 const db = loadDb();
-for (const k of ['users', 'rooms', 'friends', 'pending', 'blocks', 'follows', 'ledger', 'shops', 'orders', 'rides']) if (db[k] === undefined) db[k] = (k === 'pending') ? [] : {};
+for (const k of ['users', 'rooms', 'friends', 'pending', 'blocks', 'follows', 'ledger', 'shops', 'orders', 'rides', 'statuses']) if (db[k] === undefined) db[k] = (k === 'pending') ? [] : {};
 let saveTimer = null;
 function save() { clearTimeout(saveTimer); saveTimer = setTimeout(() => { try { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch {} }, 150); }
 // Anything that moves money is written to disk immediately, not on the small debounce above - a transfer a
@@ -160,6 +160,15 @@ const STICKERS = [
   { id: 'heart', emoji: '❤️', label: 'Red heart' }, { id: 'thinking', emoji: '🤔', label: 'Thinking' },
 ];
 const STICKER_IDS = new Set(STICKERS.map(s => s.id));
+
+// ---------- status updates (Phase 4b) ----------
+// Text-only for now, WhatsApp-style: a short message + a background color, visible to friends for 24h.
+// Photo/video status needs a media-upload pipeline this rebuild hasn't reached yet (see README) - this is
+// an honestly scoped slice of the original wishlist item, not the full thing.
+const STATUS_TTL_MS = 24 * 60 * 60 * 1000;
+const STATUS_COLORS = ['#6366f1', '#ec4899', '#22c55e', '#f59e0b', '#0ea5e9', '#ef4444'];
+function pruneExpiredStatuses() { const now = Date.now(); for (const id2 of Object.keys(db.statuses)) if (db.statuses[id2].expiresAt <= now) delete db.statuses[id2]; }
+function statusView(s) { return { id: s.id, owner: s.owner, text: s.text, color: s.color, createdAt: s.createdAt, expiresAt: s.expiresAt, viewerCount: s.viewers.length }; }
 
 // ---------- rooms (chat) ----------
 function mkRoom(kind, owner, members, name) {
@@ -489,6 +498,47 @@ const ACTIONS = {
     throw new Error('Not your ride');
   },
   rides_mine(u) { return { ok: true, ...ridesFor(u) }; },
+
+  // --- status updates (Phase 4b) ---
+  status_post(u, b) {
+    pruneExpiredStatuses();
+    const text = clean(b.text, 200).trim(); if (!text) throw new Error('Status text cannot be empty');
+    const color = STATUS_COLORS.includes(b.color) ? b.color : STATUS_COLORS[0];
+    const now = Date.now();
+    const s = { id: id(), owner: u, text, color, createdAt: now, expiresAt: now + STATUS_TTL_MS, viewers: [] };
+    db.statuses[s.id] = s; save();
+    return { ok: true, status: statusView(s) };
+  },
+  status_mine(u) {
+    pruneExpiredStatuses();
+    const list = Object.values(db.statuses).filter(s => s.owner === u).sort((a, b) => b.createdAt - a.createdAt).map(s => ({ ...statusView(s), viewers: s.viewers }));
+    return { ok: true, list };
+  },
+  status_feed(u) {
+    pruneExpiredStatuses();
+    const friends = friendsOf(u);
+    const byFriend = {};
+    for (const s of Object.values(db.statuses)) {
+      if (!friends.includes(s.owner) || blockedEither(u, s.owner)) continue;
+      (byFriend[s.owner] = byFriend[s.owner] || []).push(statusView(s));
+    }
+    const list = Object.entries(byFriend).map(([owner, statuses]) => ({ owner, statuses: statuses.sort((a, b) => b.createdAt - a.createdAt) }));
+    return { ok: true, list };
+  },
+  status_view(u, b) {
+    pruneExpiredStatuses();
+    const s = db.statuses[String(b.id || '')]; if (!s) throw new Error('That status has expired or does not exist');
+    if (s.owner !== u && !friendsOf(u).includes(s.owner)) throw new Error('You can only view friends\' statuses');
+    if (blockedEither(u, s.owner)) throw new Error('Not available');
+    if (s.owner !== u && !s.viewers.includes(u)) { s.viewers.push(u); save(); }
+    return { ok: true, status: statusView(s) };
+  },
+  status_delete(u, b) {
+    const s = db.statuses[String(b.id || '')]; if (!s) throw new Error('No such status');
+    if (s.owner !== u) throw new Error('Not your status');
+    delete db.statuses[s.id]; save();
+    return { ok: true };
+  },
 };
 
 // ---------- HTTP ----------
