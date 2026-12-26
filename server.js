@@ -170,6 +170,14 @@ const STATUS_COLORS = ['#6366f1', '#ec4899', '#22c55e', '#f59e0b', '#0ea5e9', '#
 function pruneExpiredStatuses() { const now = Date.now(); for (const id2 of Object.keys(db.statuses)) if (db.statuses[id2].expiresAt <= now) delete db.statuses[id2]; }
 function statusView(s) { return { id: s.id, owner: s.owner, text: s.text, color: s.color, createdAt: s.createdAt, expiresAt: s.expiresAt, viewerCount: s.viewers.length }; }
 
+// ---------- calls (Phase 4c) ----------
+// 1:1 only for now - group calls need a mesh or SFU, a separate later piece of work (see README). This
+// server only relays WebRTC signaling (SDP offer/answer + ICE candidates) between the two peers over the
+// existing SSE channel; actual audio/video goes peer-to-peer via WebRTC, never through this server.
+const calls = {}; // in-memory only, not persisted - a call is a live, transient thing, not durable state
+function findActiveCall(u) { return Object.values(calls).find(c => c.caller === u || c.callee === u); }
+function callPeer(c, u) { return c.caller === u ? c.callee : c.caller; }
+
 // ---------- rooms (chat) ----------
 function mkRoom(kind, owner, members, name) {
   const r = { id: id(), kind, owner, admins: kind === 'group' ? [owner] : [], members: [...new Set(members)], name: clean(name, 60), msgs: [], created: Date.now() };
@@ -539,6 +547,50 @@ const ACTIONS = {
     delete db.statuses[s.id]; save();
     return { ok: true };
   },
+
+  // --- calls (Phase 4c) ---
+  call_invite(u, b) {
+    const r = roomFor(u, b.room); if (r.kind !== 'dm') throw new Error('Calls are 1:1 only for now');
+    const peer = r.members.find(m => m !== u); if (!peer) throw new Error('No one to call');
+    if (blockedEither(u, peer)) throw new Error('Not available');
+    if (findActiveCall(u)) throw new Error('You are already in a call');
+    if (findActiveCall(peer)) throw new Error('That person is already in a call');
+    const media = b.media === 'video' ? 'video' : 'audio';
+    const sdp = b.sdp; if (!sdp) throw new Error('Missing call offer');
+    const callId = id();
+    calls[callId] = { id: callId, room: r.id, caller: u, callee: peer, status: 'ringing', media, createdAt: Date.now() };
+    push(peer, { t: 'call_invite', callId, room: r.id, from: u, media, sdp });
+    return { ok: true, callId };
+  },
+  call_answer(u, b) {
+    const c = calls[String(b.callId || '')]; if (!c) throw new Error('That call has ended');
+    if (c.callee !== u) throw new Error('Not your call to answer');
+    if (!b.sdp) throw new Error('Missing call answer');
+    c.status = 'active';
+    push(c.caller, { t: 'call_answer', callId: c.id, sdp: b.sdp });
+    return { ok: true };
+  },
+  call_decline(u, b) {
+    const c = calls[String(b.callId || '')]; if (!c) return { ok: true };
+    if (c.callee !== u && c.caller !== u) throw new Error('Not your call');
+    delete calls[c.id];
+    push(callPeer(c, u), { t: 'call_declined', callId: c.id });
+    return { ok: true };
+  },
+  call_ice(u, b) {
+    const c = calls[String(b.callId || '')]; if (!c) return { ok: true };
+    if (c.caller !== u && c.callee !== u) throw new Error('Not your call');
+    push(callPeer(c, u), { t: 'call_ice', callId: c.id, candidate: b.candidate });
+    return { ok: true };
+  },
+  call_end(u, b) {
+    const c = calls[String(b.callId || '')]; if (!c) return { ok: true };
+    if (c.caller !== u && c.callee !== u) throw new Error('Not your call');
+    delete calls[c.id];
+    push(callPeer(c, u), { t: 'call_end', callId: c.id });
+    return { ok: true };
+  },
+  calls_active(u) { return { ok: true, call: findActiveCall(u) || null }; },
 };
 
 // ---------- HTTP ----------

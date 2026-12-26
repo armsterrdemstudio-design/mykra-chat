@@ -15,6 +15,11 @@ button.on { outline: 2px solid #6366f1; }
 .toolbar { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
 .profilebox { background: var(--card); border-radius: 14px; padding: 14px; }
 .roomhead { display: flex; align-items: center; gap: 8px; padding: 8px 0; }
+.roomhead .spacer { flex: 1; }
+.calloverlay { position: fixed; inset: 0; background: rgba(0,0,0,0.75); display: flex; align-items: center; justify-content: center; z-index: 50; }
+.callbox { background: var(--card); border-radius: 16px; padding: 20px; text-align: center; min-width: 260px; }
+.callvideos { display: flex; gap: 8px; margin: 12px 0; }
+.callvideos video { width: 140px; height: 100px; background: #111; border-radius: 10px; object-fit: cover; }
 .log { height: 55vh; overflow-y: auto; background: var(--card); border-radius: 12px; padding: 10px; margin-bottom: 8px; }
 .bub { max-width: 75%; padding: 8px 12px; border-radius: 14px; margin: 6px 0; background: #f3effa; }
 .bub.out { margin-left: auto; background: var(--grad); color: #fff; }

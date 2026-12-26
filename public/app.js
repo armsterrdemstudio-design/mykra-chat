@@ -29,6 +29,9 @@ function connectStream() {
 }
 
 function handleEvent(d) {
+  if (d.t === 'call_invite' || d.t === 'call_answer' || d.t === 'call_ice' || d.t === 'call_declined' || d.t === 'call_end') {
+    handleCallEvent(d); return;
+  }
   if (d.t === 'init') {
     S.rooms = d.rooms; S.friends = d.friends; S.incoming = d.incoming; S.outgoing = d.outgoing; S.balance = d.balance; S.hasPin = d.hasPin;
     S.verifyTier = d.verifyTier || 0; S.myShop = d.myShop || null;
@@ -216,11 +219,76 @@ function renderRides(view) {
 function renderRoom(id) {
   const r = S.rooms[id]; if (!r) { S.cur = null; return renderTab(); }
   const view = $('#view');
-  view.innerHTML = `<div class="roomhead"><button data-a="back">&larr;</button><b>${esc(r.name || r.kind)}</b></div>
+  const callBtns = r.kind === 'dm' ? `<button data-a="callStart" data-media="audio">Call</button><button data-a="callStart" data-media="video">Video</button>` : '';
+  view.innerHTML = `<div class="roomhead"><button data-a="back">&larr;</button><b>${esc(r.name || r.kind)}</b><span class="spacer"></span>${callBtns}</div>
     <div class="log" id="log"></div>
     <div class="moneybar"><button data-a="sendMoneyUI">Send money</button> <button data-a="stickerPickerUI">Stickers</button></div>
     <form class="composer" id="composer"><input id="msgbox" placeholder="Message" autocomplete="off"><button>Send</button></form>`;
   act({ t: 'history', room: id }).then(j => { if (j.ok) j.list.forEach(appendMsg); });
+}
+
+// ---------------- calls (WebRTC signaling over SSE; see server.js for the Phase 4c scope note) ----------------
+// A public STUN server is used so real users behind NAT can connect; this sandbox's own network allowlist
+// cannot verify it is reachable, but two same-device/same-network peers (including our own tests) connect
+// fine via host ICE candidates alone, with or without STUN.
+const RTC_CONFIG = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+let call = null; // { callId, peer, media, pc, localStream, role: 'caller'|'callee', status }
+
+function callOverlayHTML() {
+  if (!call) return '';
+  const label = call.status === 'ringing-out' ? 'Calling @' + esc(call.peer) + '...' : call.status === 'ringing-in' ? '@' + esc(call.peer) + ' is calling...' : 'In call with @' + esc(call.peer);
+  const actions = call.status === 'ringing-in'
+    ? `<button data-a="callAccept">Accept</button><button data-a="callDecline">Decline</button>`
+    : `<button data-a="callEnd">${call.status === 'ringing-out' ? 'Cancel' : 'End call'}</button>`;
+  const videoEls = call.media === 'video' ? `<div class="callvideos"><video id="localVideo" autoplay playsinline muted></video><video id="remoteVideo" autoplay playsinline></video></div>` : `<audio id="remoteAudio" autoplay></audio>`;
+  return `<div class="calloverlay" id="calloverlay"><div class="callbox"><p>${label}</p>${videoEls}<div class="mbtns">${actions}</div></div></div>`;
+}
+
+function renderCallOverlay() {
+  let el = $('#calloverlay'); if (el) el.remove();
+  if (!call) return;
+  document.body.insertAdjacentHTML('beforeend', callOverlayHTML());
+  if (call.localStream && call.media === 'video') { const lv = $('#localVideo'); if (lv) lv.srcObject = call.localStream; }
+  if (call.remoteStream) {
+    const rv = call.media === 'video' ? $('#remoteVideo') : $('#remoteAudio');
+    if (rv) rv.srcObject = call.remoteStream;
+  }
+}
+
+function teardownCall() {
+  if (call) {
+    if (call.pc) try { call.pc.close(); } catch {}
+    if (call.localStream) call.localStream.getTracks().forEach(t => t.stop());
+  }
+  call = null; renderCallOverlay();
+}
+
+async function makePeerConnection(peer, media) {
+  const pc = new RTCPeerConnection(RTC_CONFIG);
+  pc.onicecandidate = e => { if (e.candidate && call) act({ t: 'call_ice', callId: call.callId, candidate: e.candidate }); };
+  pc.ontrack = e => { if (call) { call.remoteStream = e.streams[0]; renderCallOverlay(); } };
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: media === 'video' });
+  stream.getTracks().forEach(t => pc.addTrack(t, stream));
+  return { pc, stream };
+}
+
+async function handleCallEvent(d) {
+  if (d.t === 'call_invite') {
+    if (call) { act({ t: 'call_decline', callId: d.callId }); return; } // already busy
+    call = { callId: d.callId, peer: d.from, media: d.media, remoteSdp: d.sdp, status: 'ringing-in' };
+    renderCallOverlay();
+  } else if (d.t === 'call_answer') {
+    if (!call || call.callId !== d.callId) return;
+    await call.pc.setRemoteDescription(d.sdp);
+    call.status = 'active'; renderCallOverlay();
+  } else if (d.t === 'call_ice') {
+    if (!call || call.callId !== d.callId || !call.pc) return;
+    try { await call.pc.addIceCandidate(d.candidate); } catch {}
+  } else if (d.t === 'call_declined' || d.t === 'call_end') {
+    if (!call || call.callId !== d.callId) return;
+    toast(d.t === 'call_declined' ? 'Call declined' : 'Call ended');
+    teardownCall();
+  }
 }
 
 function cardHTML(m) {
@@ -396,6 +464,36 @@ const A = {
     const j = await act({ t: 'status_view', id: el.dataset.id }); if (!j.ok) { alert(j.error); return; }
     modal('@' + j.status.owner + "'s status", `<div class="statuschip statuschipbig" style="background:${esc(j.status.color)}">${esc(j.status.text)}</div><p class="mute">${timeAgo(j.status.createdAt)}</p>`, 'Close', () => true);
   },
+  callStart: async el => {
+    if (call) { alert('You are already in a call'); return; }
+    const r = S.rooms[S.cur]; if (!r || r.kind !== 'dm') return;
+    const peer = r.members.find(m => m !== S.me);
+    const media = el.dataset.media;
+    try {
+      const { pc, stream } = await makePeerConnection(peer, media);
+      call = { callId: null, peer, media, pc, localStream: stream, status: 'ringing-out' };
+      renderCallOverlay();
+      const offer = await pc.createOffer(); await pc.setLocalDescription(offer);
+      const j = await act({ t: 'call_invite', room: S.cur, sdp: offer, media });
+      if (!j.ok) { alert(j.error); teardownCall(); return; }
+      call.callId = j.callId;
+    } catch (e) { alert('Could not access camera/microphone: ' + e.message); teardownCall(); }
+  },
+  callAccept: async () => {
+    if (!call || call.status !== 'ringing-in') return;
+    try {
+      const { pc, stream } = await makePeerConnection(call.peer, call.media);
+      call.pc = pc; call.localStream = stream;
+      await pc.setRemoteDescription(call.remoteSdp);
+      const answer = await pc.createAnswer(); await pc.setLocalDescription(answer);
+      const j = await act({ t: 'call_answer', callId: call.callId, sdp: answer });
+      if (!j.ok) { alert(j.error); teardownCall(); return; }
+      call.status = 'active'; renderCallOverlay();
+    } catch (e) { alert('Could not access camera/microphone: ' + e.message); act({ t: 'call_decline', callId: call.callId }); teardownCall(); }
+  },
+  callDecline: () => { if (call) act({ t: 'call_decline', callId: call.callId }); teardownCall(); },
+  callEnd: () => { if (call && call.callId) act({ t: 'call_end', callId: call.callId }); teardownCall(); },
+
   stickerPickerUI: async () => {
     if (!S.stickerCatalog) { const j = await act({ t: 'stickers_list' }); if (j.ok) S.stickerCatalog = j.list; }
     const wrap = document.createElement('div'); wrap.className = 'modal';
