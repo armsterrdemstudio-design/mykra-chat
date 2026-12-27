@@ -10,8 +10,14 @@ const S = {
   stickerCatalog: null,
   statusMine: [], statusFeed: [], statusViewing: null,
   circleList: [], circleInvitesMine: [], circleSub: 'mine', sharingLocation: false,
+  liveList: [], myStream: null, liveSub: 'watch',
 };
 let geoWatchId = null, lastLocSent = 0;
+// live streaming WebRTC state (Phase 4e) - kept outside S since it holds live objects (RTCPeerConnection,
+// MediaStream), not serializable app state
+let broadcastLocalStream = null;
+const viewerPCs = new Map(); // viewer username -> RTCPeerConnection (owner side, one per viewer)
+let watchingStreamId = null, watchPC = null; // viewer side
 
 async function act(body) {
   const r = await fetch('/api/act', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'rsa' }, body: JSON.stringify(body) });
@@ -69,6 +75,20 @@ function handleEvent(d) {
   } else if (d.t === 'circle_invite') {
     S.circleInvitesMine.push({ circleId: d.circleId, circleName: d.circleName, from: d.from });
     if (S.tab === 'circle' && !S.cur) renderCircleLists(); else toast('New family circle invite from @' + d.from);
+  } else if (d.t === 'stream_live') {
+    if (!S.liveList.some(s => s.id === d.stream.id)) S.liveList.unshift(d.stream);
+    if (S.tab === 'live' && !S.cur && S.liveSub === 'watch') renderTab(); else toast('@' + d.stream.owner + ' went live');
+  } else if (d.t === 'stream_ended') {
+    S.liveList = S.liveList.filter(s => s.id !== d.streamId);
+    if (watchingStreamId === d.streamId) stopWatchingStream();
+    if (S.tab === 'live' && !S.cur) renderTab();
+  } else if (d.t === 'stream_viewer_joined') {
+    handleViewerJoined(d.viewer);
+  } else if (d.t === 'stream_viewer_left') {
+    const pc = viewerPCs.get(d.viewer); if (pc) { pc.close(); viewerPCs.delete(d.viewer); }
+    if (S.myStream) { S.myStream.viewerCount = viewerPCs.size; if (S.tab === 'live' && !S.cur) renderTab(); }
+  } else if (d.t === 'stream_signal') {
+    handleStreamSignal(d.from, d.data);
   }
 }
 
@@ -96,6 +116,10 @@ function renderTab() {
     renderStatus(view);
   } else if (S.tab === 'circle') {
     renderCircle(view);
+  } else if (S.tab === 'live') {
+    renderLive(view);
+    if (watchingStreamId && watchPC) { const v = $('#watchVideo'); if (v && watchPC.__remoteStream) v.srcObject = watchPC.__remoteStream; }
+    if (S.myStream && broadcastLocalStream) { const v = $('#broadcastPreview'); if (v) v.srcObject = broadcastLocalStream; }
   }
 }
 
@@ -163,6 +187,76 @@ function renderCircleLists() {
     <div class="list">${c.members.map(m => circleMemberRowHTML(c, m)).join('')}</div>
     <div class="toolbar"><input id="inv-${esc(c.id)}" placeholder="Invite a friend by username"><button data-a="circleInviteUI" data-cid="${esc(c.id)}">Invite</button></div>
     <button data-a="circleLeaveUI" data-cid="${esc(c.id)}">Leave circle</button></div>`).join('') : '<p class="mute">You are not in any family circles yet.</p>';
+}
+
+// ---------------- live streaming (Phase 4e; see server.js for the friends-only, mesh-signaling scope note) ----------------
+function renderLive(view) {
+  const subs = `<div class="toolbar">
+    <button data-a="liveSub" data-sub="watch" class="${S.liveSub === 'watch' ? 'on' : ''}">Watch</button>
+    <button data-a="liveSub" data-sub="broadcast" class="${S.liveSub === 'broadcast' ? 'on' : ''}">Broadcast</button>
+  </div>`;
+  if (watchingStreamId) {
+    view.innerHTML = `<div class="roomhead"><button data-a="stopWatching">&larr; Stop watching</button></div><video id="watchVideo" autoplay playsinline class="watchvideo"></video>`;
+    return;
+  }
+  if (S.liveSub === 'broadcast') {
+    if (S.myStream) {
+      view.innerHTML = subs + `<div class="profilebox"><h3>You're live: ${esc(S.myStream.title)}</h3><p class="mute">${S.myStream.viewerCount} viewer${S.myStream.viewerCount === 1 ? '' : 's'}</p>
+        <video id="broadcastPreview" autoplay playsinline muted class="watchvideo"></video>
+        <button data-a="streamStopUI">Stop broadcasting</button></div>`;
+    } else {
+      view.innerHTML = subs + `<div class="profilebox"><h3>Go live</h3><input id="streamtitle" placeholder="Stream title" maxlength="100"><button data-a="streamStartUI">Start broadcasting</button></div>`;
+    }
+  } else {
+    view.innerHTML = subs + `<div class="list" id="liveListWrap"><p class="mute">Loading...</p></div>`;
+    act({ t: 'streams_live' }).then(j => { if (j.ok) { S.liveList = j.list; renderLiveListWatch(); } });
+  }
+}
+
+function renderLiveListWatch() {
+  const el = $('#liveListWrap'); if (!el) return;
+  el.innerHTML = S.liveList.length ? S.liveList.map(s => `<div class="row"><div><b>@${esc(s.owner)}</b><br><small class="mute">${esc(s.title)} &middot; ${s.viewerCount} viewer${s.viewerCount === 1 ? '' : 's'}</small></div><button data-a="streamJoinUI" data-id="${esc(s.id)}">Watch</button></div>`).join('') : '<p class="mute">None of your friends are live right now.</p>';
+}
+
+async function handleViewerJoined(viewerName) {
+  if (!broadcastLocalStream) return;
+  const pc = new RTCPeerConnection(RTC_CONFIG);
+  broadcastLocalStream.getTracks().forEach(t => pc.addTrack(t, broadcastLocalStream));
+  pc.onicecandidate = e => { if (e.candidate) act({ t: 'stream_signal', streamId: S.myStream.id, to: viewerName, data: { type: 'ice', candidate: e.candidate } }); };
+  viewerPCs.set(viewerName, pc);
+  const offer = await pc.createOffer(); await pc.setLocalDescription(offer);
+  await act({ t: 'stream_signal', streamId: S.myStream.id, to: viewerName, data: { type: 'offer', sdp: offer } });
+  if (S.myStream) { S.myStream.viewerCount = viewerPCs.size; if (S.tab === 'live' && !S.cur) renderTab(); }
+}
+
+async function handleStreamSignal(from, data) {
+  if (data.type === 'offer') {
+    // we are a viewer receiving the streamer's offer
+    if (!watchPC) return;
+    await watchPC.setRemoteDescription(data.sdp);
+    const answer = await watchPC.createAnswer(); await watchPC.setLocalDescription(answer);
+    await act({ t: 'stream_signal', streamId: watchingStreamId, to: from, data: { type: 'answer', sdp: answer } });
+  } else if (data.type === 'answer') {
+    // we are the streamer receiving a viewer's answer
+    const pc = viewerPCs.get(from); if (pc) await pc.setRemoteDescription(data.sdp);
+  } else if (data.type === 'ice') {
+    const pc = viewerPCs.get(from) || (watchingStreamId ? watchPC : null);
+    if (pc) try { await pc.addIceCandidate(data.candidate); } catch {}
+  }
+}
+
+function stopWatchingStream() {
+  if (watchPC) { try { watchPC.close(); } catch {} watchPC = null; }
+  if (watchingStreamId) act({ t: 'stream_leave', streamId: watchingStreamId });
+  watchingStreamId = null;
+  if (S.tab === 'live') renderTab();
+}
+
+function stopBroadcasting() {
+  for (const pc of viewerPCs.values()) try { pc.close(); } catch {}
+  viewerPCs.clear();
+  if (broadcastLocalStream) { broadcastLocalStream.getTracks().forEach(t => t.stop()); broadcastLocalStream = null; }
+  S.myStream = null;
 }
 
 function renderShops(view) {
@@ -554,6 +648,29 @@ const A = {
     }, err => { alert('Could not get your location: ' + err.message); S.sharingLocation = false; renderTab(); }, { enableHighAccuracy: false, maximumAge: 5000 });
     S.sharingLocation = true; renderTab();
   },
+
+  liveSub: el => { S.liveSub = el.dataset.sub; renderTab(); },
+  streamStartUI: async () => {
+    const title = $('#streamtitle').value.trim();
+    try {
+      broadcastLocalStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+      const j = await act({ t: 'stream_start', title }); if (!j.ok) { alert(j.error); broadcastLocalStream.getTracks().forEach(t => t.stop()); broadcastLocalStream = null; return; }
+      S.myStream = j.stream; renderTab();
+    } catch (e) { alert('Could not access camera/microphone: ' + e.message); }
+  },
+  streamStopUI: async () => {
+    if (S.myStream) await act({ t: 'stream_stop' });
+    stopBroadcasting(); renderTab();
+  },
+  streamJoinUI: async el => {
+    const j = await act({ t: 'stream_join', streamId: el.dataset.id }); if (!j.ok) { alert(j.error); return; }
+    watchingStreamId = el.dataset.id;
+    watchPC = new RTCPeerConnection(RTC_CONFIG);
+    watchPC.onicecandidate = e => { if (e.candidate) act({ t: 'stream_signal', streamId: watchingStreamId, to: j.stream.owner, data: { type: 'ice', candidate: e.candidate } }); };
+    watchPC.ontrack = e => { watchPC.__remoteStream = e.streams[0]; const v = $('#watchVideo'); if (v) v.srcObject = e.streams[0]; };
+    renderTab();
+  },
+  stopWatching: () => stopWatchingStream(),
 
   callStart: async el => {
     if (call) { alert('You are already in a call'); return; }

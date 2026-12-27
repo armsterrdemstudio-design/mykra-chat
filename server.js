@@ -178,6 +178,15 @@ const calls = {}; // in-memory only, not persisted - a call is a live, transient
 function findActiveCall(u) { return Object.values(calls).find(c => c.caller === u || c.callee === u); }
 function callPeer(c, u) { return c.caller === u ? c.callee : c.caller; }
 
+// ---------- live streaming (Phase 4e) ----------
+// Friends-only for now (consistent with status/circle's social-graph-gated model) - a fully public,
+// discoverable live feed is a further-out enhancement, not built here. Broadcasting uses one WebRTC peer
+// connection per viewer (a mesh), fine for a handful of viewers; this server only relays signaling
+// messages between the streamer and each viewer, never routes the actual audio/video.
+const liveStreams = {}; // in-memory only, not persisted - same rationale as calls
+function findLiveStreamByOwner(u) { return Object.values(liveStreams).find(s => s.owner === u); }
+function streamView(s) { return { id: s.id, owner: s.owner, title: s.title, viewerCount: s.viewers.size, createdAt: s.createdAt }; }
+
 // ---------- family circle (Phase 4d) ----------
 // Consent-based live location sharing: an invite must be explicitly accepted before anyone's location is
 // shared with anyone, and only within a circle both are members of - never a one-sided "follow".
@@ -662,6 +671,49 @@ const ACTIONS = {
     const usr = getUser(u); const loc = { lat, lng, ts: Date.now() };
     usr.lastLocation = loc; save();
     pushCircleLocation(u, loc);
+    return { ok: true };
+  },
+
+  // --- live streaming (Phase 4e) ---
+  stream_start(u, b) {
+    if (findLiveStreamByOwner(u)) throw new Error('You are already live');
+    const title = clean(b.title, 100).trim() || (getUser(u).username + ' is live');
+    const s = { id: id(), owner: u, title, viewers: new Set(), createdAt: Date.now() };
+    liveStreams[s.id] = s;
+    for (const f of friendsOf(u)) if (!blockedEither(u, f)) push(f, { t: 'stream_live', stream: streamView(s) });
+    return { ok: true, stream: streamView(s) };
+  },
+  stream_stop(u, b) {
+    const s = findLiveStreamByOwner(u); if (!s) return { ok: true };
+    for (const v of s.viewers) push(v, { t: 'stream_ended', streamId: s.id });
+    delete liveStreams[s.id];
+    return { ok: true };
+  },
+  streams_live(u) {
+    const friends = friendsOf(u);
+    const list = Object.values(liveStreams).filter(s => friends.includes(s.owner) && !blockedEither(u, s.owner)).map(streamView);
+    return { ok: true, list };
+  },
+  stream_join(u, b) {
+    const s = liveStreams[String(b.streamId || '')]; if (!s) throw new Error('That stream has ended');
+    if (s.owner === u) throw new Error('You cannot watch your own stream');
+    if (!friendsOf(u).includes(s.owner) || blockedEither(u, s.owner)) throw new Error('You can only watch friends\' streams');
+    s.viewers.add(u);
+    push(s.owner, { t: 'stream_viewer_joined', streamId: s.id, viewer: u });
+    return { ok: true, stream: streamView(s) };
+  },
+  stream_leave(u, b) {
+    const s = liveStreams[String(b.streamId || '')]; if (!s) return { ok: true };
+    if (s.viewers.delete(u)) push(s.owner, { t: 'stream_viewer_left', streamId: s.id, viewer: u });
+    return { ok: true };
+  },
+  stream_signal(u, b) {
+    const s = liveStreams[String(b.streamId || '')]; if (!s) throw new Error('That stream has ended');
+    const to = String(b.to || '').toLowerCase();
+    const isOwnerToViewer = u === s.owner && s.viewers.has(to);
+    const isViewerToOwner = to === s.owner && s.viewers.has(u);
+    if (!isOwnerToViewer && !isViewerToOwner) throw new Error('Not part of this stream');
+    push(to, { t: 'stream_signal', streamId: s.id, from: u, data: b.data });
     return { ok: true };
   },
 };
