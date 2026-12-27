@@ -45,11 +45,11 @@ function hit(key, n, ms) {
 function loadDb() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); }
   catch {
-    return { users: {}, rooms: {}, friends: {}, pending: [], blocks: {}, follows: {}, ledger: {}, shops: {}, orders: {}, rides: {}, statuses: {}, circles: {}, circleInvites: [] };
+    return { users: {}, rooms: {}, friends: {}, pending: [], blocks: {}, follows: {}, ledger: {}, shops: {}, orders: {}, rides: {}, statuses: {}, circles: {}, circleInvites: [], reports: {} };
   }
 }
 const db = loadDb();
-for (const k of ['users', 'rooms', 'friends', 'pending', 'blocks', 'follows', 'ledger', 'shops', 'orders', 'rides', 'statuses', 'circles', 'circleInvites']) if (db[k] === undefined) db[k] = (k === 'pending' || k === 'circleInvites') ? [] : {};
+for (const k of ['users', 'rooms', 'friends', 'pending', 'blocks', 'follows', 'ledger', 'shops', 'orders', 'rides', 'statuses', 'circles', 'circleInvites', 'reports']) if (db[k] === undefined) db[k] = (k === 'pending' || k === 'circleInvites') ? [] : {};
 let saveTimer = null;
 function save() { clearTimeout(saveTimer); saveTimer = setTimeout(() => { try { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch {} }, 150); }
 // Anything that moves money is written to disk immediately, not on the small debounce above - a transfer a
@@ -93,6 +93,11 @@ function userFor(req) {
   s.lastActive = Date.now(); return s.user;
 }
 function sidFor(req) { return parseCookies(req).sid; }
+
+// Admins are granted out-of-band by whoever runs the server (ADMIN_USERS=alice,bob env var) - there is
+// no in-app "promote to admin" flow yet, which is deliberate: that would need its own audit trail.
+const ADMIN_USERS = new Set(String(process.env.ADMIN_USERS || '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean));
+function isAdmin(u) { return ADMIN_USERS.has(String(u || '').toLowerCase()); }
 
 // ---------- wallet ----------
 const WELCOME_BONUS = Number(process.env.DEMO_MODE) === 0 ? 0 : 50000; // demo-mode starting balance, R500
@@ -300,6 +305,7 @@ function initPayload(u) {
     t: 'init', me: u, rooms, balance: bank.balance(A(u)), hasPin: !!usr.pin, verifyTier: usr.verifyTier || 0,
     myShop: myShop ? shopView(myShop, u) : null, orders: ordersFor(u),
     driverOnline: !!usr.driverOnline, rides: ridesFor(u),
+    isAdmin: isAdmin(u),
     ...socialState(u),
   };
 }
@@ -314,7 +320,7 @@ const ACTIONS = {
     if (pw.length < 8) throw new Error('Password must be at least 8 characters');
     if (!hit('register', 100, 60 * 60e3)) throw new Error('Too many sign-ups right now, try again later');
     const key = name.toLowerCase();
-    db.users[key] = { username: name, pass: hashPassword(pw), created: Date.now(), bio: '', photo: null, pin: null, verifyTier: 0, driverOnline: false, activeRide: null };
+    db.users[key] = { username: name, pass: hashPassword(pw), created: Date.now(), bio: '', photo: null, pin: null, verifyTier: 0, driverOnline: false, activeRide: null, suspended: false };
     if (WELCOME_BONUS) bank.credit(A(key), WELCOME_BONUS, 'demo welcome bonus');
     saveSync(); audit('register', { user: key });
     sendSid(startSession(key, meta));
@@ -329,7 +335,7 @@ const ACTIONS = {
     return { ok: true, me: name };
   },
   logout(u, b, sendSid, sid) { endSession(sid); return { ok: true }; },
-  whoami(u) { return { ok: true, me: u }; },
+  whoami(u) { return { ok: true, me: u, suspended: !!(db.users[u] && db.users[u].suspended), isAdmin: isAdmin(u) }; },
   sessions_mine(u, b, sendSid, sid) {
     const list = [];
     for (const [s, data] of SESS.entries()) if (data.user === u) list.push({ publicId: data.publicId, device: deviceLabel(data.meta.ua), ip: data.meta.ip || '', created: data.created, lastActive: data.lastActive, current: s === sid });
@@ -382,6 +388,57 @@ const ACTIONS = {
     db.blocks[u] = [...new Set([...(db.blocks[u] || []), who])]; save(); return { ok: true };
   },
   unblock(u, b) { const who = String(b.who || '').toLowerCase(); db.blocks[u] = blocksOf(u).filter(x => x !== who); save(); return { ok: true }; },
+
+  // --- moderation & reporting ---
+  // Reports feed an admin review queue (ADMIN_USERS env var) rather than acting automatically - a human
+  // decides what, if anything, to do. The one automatic enforcement tool is suspension, and only an admin
+  // can apply it. There is no in-app "promote to admin" flow (see isAdmin above) and no automated content
+  // scanning - this is a reporting + human-review pipeline, not a moderation AI.
+  report_submit(u, b) {
+    const targetType = String(b.targetType || '');
+    if (!['user', 'message', 'status', 'shop', 'ride', 'stream'].includes(targetType)) throw new Error('Invalid report type');
+    const targetId = String(b.targetId || '').trim(); if (!targetId) throw new Error('Nothing to report');
+    if (targetType === 'user' && targetId.toLowerCase() === u) throw new Error('You can\'t report yourself');
+    const reason = clean(b.reason, 200); if (!reason) throw new Error('Please give a reason');
+    if (!hit('report:' + u, 20, 60 * 60e3)) throw new Error('Too many reports right now, try again later');
+    const rid = id();
+    const rep = { id: rid, reporter: u, targetType, targetId, room: b.room ? String(b.room) : null, reason, note: clean(b.note, 500), status: 'open', createdAt: Date.now(), reviewedBy: null, reviewedAt: null, resolution: null };
+    db.reports[rid] = rep; save(); audit('report_submit', { by: u, targetType, targetId, reason });
+    return { ok: true, report: rep };
+  },
+  reports_mine(u) {
+    return { ok: true, list: Object.values(db.reports).filter(r => r.reporter === u).sort((a, b2) => b2.createdAt - a.createdAt) };
+  },
+  reports_list(u, b) {
+    if (!isAdmin(u)) throw new Error('Not authorized');
+    const status = b.status ? String(b.status) : null;
+    const list = Object.values(db.reports).filter(r => !status || r.status === status).sort((a, b2) => b2.createdAt - a.createdAt);
+    return { ok: true, list };
+  },
+  report_resolve(u, b) {
+    if (!isAdmin(u)) throw new Error('Not authorized');
+    const r = db.reports[String(b.id || '')]; if (!r) throw new Error('No such report');
+    const status = String(b.status || '');
+    if (!['reviewed', 'actioned', 'dismissed'].includes(status)) throw new Error('Invalid status');
+    r.status = status; r.reviewedBy = u; r.reviewedAt = Date.now(); r.resolution = clean(b.resolution, 500);
+    save(); audit('report_resolve', { by: u, reportId: r.id, status });
+    return { ok: true, report: r };
+  },
+  user_suspend(u, b) {
+    if (!isAdmin(u)) throw new Error('Not authorized');
+    const target = String(b.username || '').toLowerCase().trim(); const tu = db.users[target]; if (!tu) throw new Error('No such user');
+    if (target === u) throw new Error('You can\'t suspend yourself');
+    tu.suspended = true; save(); audit('user_suspend', { by: u, target });
+    // Force out every live session for this user immediately - suspension takes effect right away, not on next login.
+    for (const [sid, data] of [...SESS.entries()]) if (data.user === target) endSession(sid);
+    return { ok: true };
+  },
+  user_unsuspend(u, b) {
+    if (!isAdmin(u)) throw new Error('Not authorized');
+    const target = String(b.username || '').toLowerCase().trim(); const tu = db.users[target]; if (!tu) throw new Error('No such user');
+    tu.suspended = false; save(); audit('user_unsuspend', { by: u, target });
+    return { ok: true };
+  },
 
   // --- chat ---
   open_dm(u, b) {
@@ -766,6 +823,10 @@ const server = http.createServer(async (req, res) => {
     const needsAuth = t !== 'register' && t !== 'login';
     const u = userFor(req);
     if (needsAuth && !u) return json(res, 401, { error: 'Please log in' });
+    // A suspended account stays logged in only enough to see why and sign out - every other action is blocked.
+    if (u && db.users[u] && db.users[u].suspended && t !== 'whoami' && t !== 'logout') {
+      return json(res, 403, { error: 'Your account has been suspended. Contact support if you think this is a mistake.' });
+    }
     let setSid = null;
     const sendSid = sid => { setSid = sid; };
     try {

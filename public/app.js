@@ -12,6 +12,7 @@ const S = {
   circleList: [], circleInvitesMine: [], circleSub: 'mine', sharingLocation: false,
   liveList: [], myStream: null, liveSub: 'watch',
   sessionsMine: [],
+  isAdmin: false, reportsMine: [], adminQueue: [], adminQueueFilter: '',
 };
 let geoWatchId = null, lastLocSent = 0;
 // live streaming WebRTC state (Phase 4e) - kept outside S since it holds live objects (RTCPeerConnection,
@@ -20,10 +21,20 @@ let broadcastLocalStream = null;
 const viewerPCs = new Map(); // viewer username -> RTCPeerConnection (owner side, one per viewer)
 let watchingStreamId = null, watchPC = null; // viewer side
 
+let suspendedScreenShown = false;
+function showSuspendedScreen(msg) {
+  if (suspendedScreenShown) return; suspendedScreenShown = true;
+  document.body.innerHTML = `<div class="suspendedbox"><h1>Account suspended</h1><p>${esc(msg || 'Your account has been suspended.')}</p><button id="suspLogout">Log out</button></div>`;
+  document.getElementById('suspLogout').onclick = async () => { await act({ t: 'logout' }); location.reload(); };
+}
+
 async function act(body) {
   const r = await fetch('/api/act', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'rsa' }, body: JSON.stringify(body) });
   const j = await r.json().catch(() => ({ error: 'Bad response' }));
-  if (!r.ok) return { ok: false, error: j.error || 'Something went wrong' };
+  if (!r.ok) {
+    if (r.status === 403 && /suspended/i.test(j.error || '') && body.t !== 'logout') showSuspendedScreen(j.error);
+    return { ok: false, error: j.error || 'Something went wrong' };
+  }
   return j;
 }
 
@@ -46,6 +57,7 @@ function handleEvent(d) {
     S.verifyTier = d.verifyTier || 0; S.myShop = d.myShop || null;
     S.ordersAsBuyer = (d.orders && d.orders.asBuyer) || []; S.ordersAsSeller = (d.orders && d.orders.asSeller) || [];
     S.driverOnline = !!d.driverOnline; S.ridesAsRider = (d.rides && d.rides.asRider) || []; S.ridesAsDriver = (d.rides && d.rides.asDriver) || [];
+    S.isAdmin = !!d.isAdmin;
     renderTab();
   } else if (d.t === 'room') {
     S.rooms[d.room.id] = d.room; renderTab();
@@ -103,14 +115,20 @@ function renderTab() {
   } else if (S.tab === 'friends') {
     view.innerHTML = `<div class="toolbar"><input id="fn" placeholder="Username"><button data-a="addFriend">Add a friend</button></div>
       ${S.incoming.length ? '<h3>Requests</h3>' + S.incoming.map(f => `<div class="row"><b>@${esc(f)}</b><button data-a="acceptFriend" data-who="${esc(f)}">Accept</button><button data-a="declineFriend" data-who="${esc(f)}">Decline</button></div>`).join('') : ''}
-      <h3>Friends</h3>${S.friends.length ? S.friends.map(f => `<div class="row"><b>@${esc(f)}</b><button data-a="openDm" data-who="${esc(f)}">Message</button></div>`).join('') : '<p class="mute">No friends yet. Add someone by username.</p>'}`;
+      <h3>Friends</h3>${S.friends.length ? S.friends.map(f => `<div class="row"><b>@${esc(f)}</b><button data-a="openDm" data-who="${esc(f)}">Message</button><button class="minor" data-a="reportUI" data-type="user" data-id="${esc(f)}">Report</button></div>`).join('') : '<p class="mute">No friends yet. Add someone by username.</p>'}`;
   } else if (S.tab === 'profile') {
     view.innerHTML = `<div class="profilebox"><h2>@${esc(S.me)}</h2><p>Wallet balance: R${(S.balance / 100).toFixed(2)}</p>
       <button data-a="pinUI">${S.hasPin ? 'Change payment PIN' : 'Set up payment PIN'}</button>
       <button data-a="logout">Log out</button>
       </div>
-      <div class="profilebox"><h3>Devices &amp; sessions</h3><div class="list" id="sessionsList"><p class="mute">Loading...</p></div></div>`;
+      <div class="profilebox"><h3>Devices &amp; sessions</h3><div class="list" id="sessionsList"><p class="mute">Loading...</p></div></div>
+      <div class="profilebox"><h3>My reports</h3><p class="mute">Things you've reported, and how they were handled.</p><div class="list" id="reportsMineList"><p class="mute">Loading...</p></div></div>
+      ${S.isAdmin ? `<div class="profilebox"><h3>Admin: moderation queue</h3>
+        <div class="toolbar"><select id="queueFilter">${['', 'open', 'reviewed', 'actioned', 'dismissed'].map(v => `<option value="${v}" ${S.adminQueueFilter === v ? 'selected' : ''}>${v ? v[0].toUpperCase() + v.slice(1) : 'All'}</option>`).join('')}</select><button data-a="queueFilterApply">Filter</button></div>
+        <div class="list" id="adminQueueList"><p class="mute">Loading...</p></div></div>` : ''}`;
     act({ t: 'sessions_mine' }).then(j => { if (j.ok) { S.sessionsMine = j.list; renderSessionsList(); } });
+    act({ t: 'reports_mine' }).then(j => { if (j.ok) { S.reportsMine = j.list; renderReportsMineList(); } });
+    if (S.isAdmin) loadAdminQueue();
   } else if (S.tab === 'shops') {
     renderShops(view);
   } else if (S.tab === 'rides') {
@@ -131,6 +149,32 @@ function money(c) { return 'R' + (c / 100).toFixed(2); }
 function renderSessionsList() {
   const el = $('#sessionsList'); if (!el) return;
   el.innerHTML = S.sessionsMine.map(s => `<div class="row"><div>${esc(s.device) || 'Unknown device'}${s.current ? ' <b>(this device)</b>' : ''}<br><small class="mute">Last active ${timeAgo(s.lastActive)}</small></div>${s.current ? '' : `<button data-a="sessionRevokeUI" data-id="${esc(s.publicId)}">Log out</button>`}</div>`).join('') || '<p class="mute">No sessions found.</p>';
+}
+
+const REPORT_STATUS_LABEL = { open: 'Open', reviewed: 'Reviewed', actioned: 'Actioned', dismissed: 'Dismissed' };
+function reportRowHTML(r, withActions) {
+  return `<div class="row reportrow"><div>
+      <b>${esc(r.targetType)}</b> &middot; <code>${esc(r.targetId)}</code>${withActions ? ` &middot; by @${esc(r.reporter)}` : ''}
+      <br>${esc(r.reason)}${r.note ? `<br><small class="mute">${esc(r.note)}</small>` : ''}
+      <br><small class="mute">${esc(REPORT_STATUS_LABEL[r.status] || r.status)} &middot; ${timeAgo(r.createdAt)}${r.resolution ? ` &middot; ${esc(r.resolution)}` : ''}</small>
+    </div>
+    ${withActions ? `<div class="reportactions">
+      <button data-a="adminResolveUI" data-id="${esc(r.id)}" data-status="reviewed">Mark reviewed</button>
+      <button data-a="adminResolveUI" data-id="${esc(r.id)}" data-status="actioned">Mark actioned</button>
+      <button data-a="adminResolveUI" data-id="${esc(r.id)}" data-status="dismissed">Dismiss</button>
+      ${r.targetType === 'user' ? `<button class="minor" data-a="adminSuspendUI" data-id="${esc(r.targetId)}">Suspend user</button><button class="minor" data-a="adminUnsuspendUI" data-id="${esc(r.targetId)}">Unsuspend</button>` : ''}
+    </div>` : ''}</div>`;
+}
+function renderReportsMineList() {
+  const el = $('#reportsMineList'); if (!el) return;
+  el.innerHTML = S.reportsMine.map(r => reportRowHTML(r, false)).join('') || '<p class="mute">You haven\'t reported anything.</p>';
+}
+async function loadAdminQueue() {
+  const j = await act({ t: 'reports_list', status: S.adminQueueFilter || undefined }); if (j.ok) { S.adminQueue = j.list; renderAdminQueueList(); }
+}
+function renderAdminQueueList() {
+  const el = $('#adminQueueList'); if (!el) return;
+  el.innerHTML = S.adminQueue.map(r => reportRowHTML(r, true)).join('') || '<p class="mute">Nothing in the queue.</p>';
 }
 
 function timeAgo(ts) {
@@ -531,6 +575,32 @@ const A = {
     S.sessionsMine = S.sessionsMine.filter(s => s.publicId !== el.dataset.id); renderSessionsList(); toast('Device logged out');
   },
 
+  reportUI: el => {
+    const targetType = el.dataset.type, targetId = el.dataset.id;
+    modal(`Report @${targetId}`, '<input id="repReason" placeholder="Reason (required)" maxlength="200"><textarea id="repNote" placeholder="More detail (optional)" maxlength="500"></textarea>', 'Submit report', async () => {
+      const reason = $('#repReason').value.trim(); if (!reason) { alert('Please give a reason'); return false; }
+      const j = await act({ t: 'report_submit', targetType, targetId, reason, note: $('#repNote').value.trim() });
+      if (!j.ok) { alert(j.error); return false; }
+      toast('Report submitted'); return true;
+    });
+  },
+  adminResolveUI: async el => {
+    const resolution = prompt('Resolution note (optional):') || '';
+    const j = await act({ t: 'report_resolve', id: el.dataset.id, status: el.dataset.status, resolution });
+    if (!j.ok) { alert(j.error); return; }
+    loadAdminQueue(); toast('Report updated');
+  },
+  adminSuspendUI: async el => {
+    if (!confirm(`Suspend @${el.dataset.id}? They will be logged out everywhere immediately.`)) return;
+    const j = await act({ t: 'user_suspend', username: el.dataset.id }); if (!j.ok) { alert(j.error); return; }
+    toast('User suspended');
+  },
+  adminUnsuspendUI: async el => {
+    const j = await act({ t: 'user_unsuspend', username: el.dataset.id }); if (!j.ok) { alert(j.error); return; }
+    toast('User unsuspended');
+  },
+  queueFilterApply: () => { S.adminQueueFilter = $('#queueFilter').value; loadAdminQueue(); },
+
   verifyStartUI: () => {
     modal('Verify your ID', '<input id="vname" placeholder="Full name as on your ID">', 'Verify', async () => {
       const j = await act({ t: 'verify_start', name: $('#vname').value.trim() }); if (!j.ok) { alert(j.error); return false; }
@@ -749,4 +819,8 @@ document.addEventListener('submit', async e => {
 });
 
 // Try an existing session first (a cookie from an earlier visit), so a refresh doesn't force a re-login.
-act({ t: 'whoami' }).then(j => { if (j.ok) { S.me = j.me; showApp(); } });
+act({ t: 'whoami' }).then(j => {
+  if (!j.ok) return;
+  if (j.suspended) { showSuspendedScreen('Your account has been suspended. Contact support if you think this is a mistake.'); return; }
+  S.me = j.me; showApp();
+});
