@@ -9,7 +9,9 @@ const S = {
   driverOnline: false, ridesAsRider: [], ridesAsDriver: [], ridesAvailable: [], rideSub: 'request',
   stickerCatalog: null,
   statusMine: [], statusFeed: [], statusViewing: null,
+  circleList: [], circleInvitesMine: [], circleSub: 'mine', sharingLocation: false,
 };
+let geoWatchId = null, lastLocSent = 0;
 
 async function act(body) {
   const r = await fetch('/api/act', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'rsa' }, body: JSON.stringify(body) });
@@ -61,6 +63,12 @@ function handleEvent(d) {
   } else if (d.t === 'ride_available') {
     if (!S.ridesAvailable.some(r => r.id === d.ride.id)) S.ridesAvailable.unshift(d.ride);
     if (S.tab === 'rides' && !S.cur && S.rideSub === 'drive') renderTab();
+  } else if (d.t === 'circle_location') {
+    for (const c of S.circleList) { const m = c.members.find(x => x.username === d.username); if (m) m.location = d.location; }
+    if (S.tab === 'circle' && !S.cur && S.circleSub === 'mine') renderCircleLists();
+  } else if (d.t === 'circle_invite') {
+    S.circleInvitesMine.push({ circleId: d.circleId, circleName: d.circleName, from: d.from });
+    if (S.tab === 'circle' && !S.cur) renderCircleLists(); else toast('New family circle invite from @' + d.from);
   }
 }
 
@@ -86,6 +94,8 @@ function renderTab() {
     renderRides(view);
   } else if (S.tab === 'status') {
     renderStatus(view);
+  } else if (S.tab === 'circle') {
+    renderCircle(view);
   }
 }
 
@@ -117,6 +127,42 @@ function renderStatusMineList() {
 function renderStatusFeedList() {
   const el = $('#statusFeedList'); if (!el) return;
   el.innerHTML = S.statusFeed.length ? S.statusFeed.map(entry => `<div class="row"><b>@${esc(entry.owner)}</b><div>${entry.statuses.map(s => `<button class="statuschip" style="background:${esc(s.color)}" data-a="statusViewUI" data-id="${esc(s.id)}">${esc(s.text)}</button>`).join('')}</div></div>`).join('') : '<p class="mute">None of your friends have an active status right now.</p>';
+}
+
+function circleMemberRowHTML(c, m) {
+  const loc = m.location;
+  const locText = loc ? `<a href="https://www.google.com/maps?q=${loc.lat},${loc.lng}" target="_blank" rel="noopener">view on map</a> &middot; ${timeAgo(loc.ts)}` : 'no location shared yet';
+  const removeBtn = (c.owner === S.me && m.username !== S.me) ? `<button data-a="circleRemoveMember" data-cid="${esc(c.id)}" data-who="${esc(m.username)}">Remove</button>` : '';
+  return `<div class="row"><div>@${esc(m.username)}${m.username === c.owner ? ' (owner)' : ''}<br><small class="mute">${locText}</small></div>${removeBtn}</div>`;
+}
+
+function renderCircle(view) {
+  const subs = `<div class="toolbar">
+    <button data-a="circleSub" data-sub="mine" class="${S.circleSub === 'mine' ? 'on' : ''}">My circles</button>
+    <button data-a="circleSub" data-sub="invites" class="${S.circleSub === 'invites' ? 'on' : ''}">Invites${S.circleInvitesMine.length ? ' (' + S.circleInvitesMine.length + ')' : ''}</button>
+  </div>`;
+  if (S.circleSub === 'invites') {
+    view.innerHTML = subs + '<div class="list" id="circleInvitesList"><p class="mute">Loading...</p></div>';
+  } else {
+    view.innerHTML = subs + `<div class="toolbar"><input id="circlename" placeholder="New circle name"><button data-a="circleCreateUI">Create circle</button></div>
+      <div class="toolbar"><button data-a="locationShareToggle">${S.sharingLocation ? 'Stop sharing my location' : 'Share my location with my circles'}</button></div>
+      <div id="circleListWrap"><p class="mute">Loading...</p></div>`;
+  }
+  Promise.all([act({ t: 'circles_mine' }), act({ t: 'circle_invites_mine' })]).then(([mine, invites]) => {
+    if (mine.ok) S.circleList = mine.list;
+    if (invites.ok) S.circleInvitesMine = invites.list;
+    renderCircleLists();
+  });
+}
+
+function renderCircleLists() {
+  const invEl = $('#circleInvitesList');
+  if (invEl) invEl.innerHTML = S.circleInvitesMine.length ? S.circleInvitesMine.map(i => `<div class="row"><div>"${esc(i.circleName)}" from @${esc(i.from)}</div><div><button data-a="circleAcceptUI" data-cid="${esc(i.circleId)}">Accept</button> <button data-a="circleDeclineUI" data-cid="${esc(i.circleId)}">Decline</button></div></div>`).join('') : '<p class="mute">No pending invites.</p>';
+  const listEl = $('#circleListWrap');
+  if (listEl) listEl.innerHTML = S.circleList.length ? S.circleList.map(c => `<div class="profilebox"><h3>${esc(c.name)}</h3>
+    <div class="list">${c.members.map(m => circleMemberRowHTML(c, m)).join('')}</div>
+    <div class="toolbar"><input id="inv-${esc(c.id)}" placeholder="Invite a friend by username"><button data-a="circleInviteUI" data-cid="${esc(c.id)}">Invite</button></div>
+    <button data-a="circleLeaveUI" data-cid="${esc(c.id)}">Leave circle</button></div>`).join('') : '<p class="mute">You are not in any family circles yet.</p>';
 }
 
 function renderShops(view) {
@@ -464,6 +510,51 @@ const A = {
     const j = await act({ t: 'status_view', id: el.dataset.id }); if (!j.ok) { alert(j.error); return; }
     modal('@' + j.status.owner + "'s status", `<div class="statuschip statuschipbig" style="background:${esc(j.status.color)}">${esc(j.status.text)}</div><p class="mute">${timeAgo(j.status.createdAt)}</p>`, 'Close', () => true);
   },
+  circleSub: el => { S.circleSub = el.dataset.sub; renderTab(); },
+  circleCreateUI: async () => {
+    const name = $('#circlename').value.trim(); if (!name) { alert('Enter a name'); return; }
+    const j = await act({ t: 'circle_create', name }); if (!j.ok) { alert(j.error); return; }
+    S.circleList.push(j.circle); renderCircleLists();
+  },
+  circleInviteUI: async el => {
+    const input = $('#inv-' + el.dataset.cid); const to = input.value.trim(); if (!to) return;
+    const j = await act({ t: 'circle_invite', circleId: el.dataset.cid, to }); if (!j.ok) { alert(j.error); return; }
+    input.value = ''; toast('Invite sent to @' + to);
+  },
+  circleAcceptUI: async el => {
+    const j = await act({ t: 'circle_accept', circleId: el.dataset.cid }); if (!j.ok) { alert(j.error); return; }
+    S.circleInvitesMine = S.circleInvitesMine.filter(i => i.circleId !== el.dataset.cid);
+    const i = S.circleList.findIndex(c => c.id === j.circle.id); if (i >= 0) S.circleList[i] = j.circle; else S.circleList.push(j.circle);
+    renderTab();
+  },
+  circleDeclineUI: async el => {
+    await act({ t: 'circle_decline', circleId: el.dataset.cid });
+    S.circleInvitesMine = S.circleInvitesMine.filter(i => i.circleId !== el.dataset.cid);
+    renderCircleLists();
+  },
+  circleLeaveUI: async el => {
+    await act({ t: 'circle_leave', circleId: el.dataset.cid });
+    S.circleList = S.circleList.filter(c => c.id !== el.dataset.cid);
+    renderCircleLists();
+  },
+  circleRemoveMember: async el => {
+    const j = await act({ t: 'circle_remove_member', circleId: el.dataset.cid, who: el.dataset.who }); if (!j.ok) { alert(j.error); return; }
+    const i = S.circleList.findIndex(c => c.id === j.circle.id); if (i >= 0) S.circleList[i] = j.circle; renderCircleLists();
+  },
+  locationShareToggle: () => {
+    if (!navigator.geolocation) { alert('Geolocation is not available in this browser'); return; }
+    if (S.sharingLocation) {
+      if (geoWatchId !== null) navigator.geolocation.clearWatch(geoWatchId);
+      geoWatchId = null; S.sharingLocation = false; renderTab(); return;
+    }
+    geoWatchId = navigator.geolocation.watchPosition(pos => {
+      const now = Date.now(); if (now - lastLocSent < 8000) return; // throttle updates
+      lastLocSent = now;
+      act({ t: 'circle_location_update', lat: pos.coords.latitude, lng: pos.coords.longitude });
+    }, err => { alert('Could not get your location: ' + err.message); S.sharingLocation = false; renderTab(); }, { enableHighAccuracy: false, maximumAge: 5000 });
+    S.sharingLocation = true; renderTab();
+  },
+
   callStart: async el => {
     if (call) { alert('You are already in a call'); return; }
     const r = S.rooms[S.cur]; if (!r || r.kind !== 'dm') return;

@@ -45,11 +45,11 @@ function hit(key, n, ms) {
 function loadDb() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); }
   catch {
-    return { users: {}, rooms: {}, friends: {}, pending: [], blocks: {}, follows: {}, ledger: {}, shops: {}, orders: {}, rides: {}, statuses: {} };
+    return { users: {}, rooms: {}, friends: {}, pending: [], blocks: {}, follows: {}, ledger: {}, shops: {}, orders: {}, rides: {}, statuses: {}, circles: {}, circleInvites: [] };
   }
 }
 const db = loadDb();
-for (const k of ['users', 'rooms', 'friends', 'pending', 'blocks', 'follows', 'ledger', 'shops', 'orders', 'rides', 'statuses']) if (db[k] === undefined) db[k] = (k === 'pending') ? [] : {};
+for (const k of ['users', 'rooms', 'friends', 'pending', 'blocks', 'follows', 'ledger', 'shops', 'orders', 'rides', 'statuses', 'circles', 'circleInvites']) if (db[k] === undefined) db[k] = (k === 'pending' || k === 'circleInvites') ? [] : {};
 let saveTimer = null;
 function save() { clearTimeout(saveTimer); saveTimer = setTimeout(() => { try { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch {} }, 150); }
 // Anything that moves money is written to disk immediately, not on the small debounce above - a transfer a
@@ -177,6 +177,20 @@ function statusView(s) { return { id: s.id, owner: s.owner, text: s.text, color:
 const calls = {}; // in-memory only, not persisted - a call is a live, transient thing, not durable state
 function findActiveCall(u) { return Object.values(calls).find(c => c.caller === u || c.callee === u); }
 function callPeer(c, u) { return c.caller === u ? c.callee : c.caller; }
+
+// ---------- family circle (Phase 4d) ----------
+// Consent-based live location sharing: an invite must be explicitly accepted before anyone's location is
+// shared with anyone, and only within a circle both are members of - never a one-sided "follow".
+function circlesFor(u) { return Object.values(db.circles).filter(c => c.members.includes(u)); }
+function circleMembersLoc(c) {
+  return c.members.map(m => { const usr = getUser(m); return { username: m, location: usr && usr.lastLocation ? usr.lastLocation : null }; });
+}
+function circleView(c) { return { id: c.id, name: c.name, owner: c.owner, members: circleMembersLoc(c) }; }
+function pushCircleLocation(u, loc) {
+  const mates = new Set();
+  for (const c of circlesFor(u)) for (const m of c.members) if (m !== u) mates.add(m);
+  for (const m of mates) push(m, { t: 'circle_location', username: u, location: loc });
+}
 
 // ---------- rooms (chat) ----------
 function mkRoom(kind, owner, members, name) {
@@ -591,6 +605,65 @@ const ACTIONS = {
     return { ok: true };
   },
   calls_active(u) { return { ok: true, call: findActiveCall(u) || null }; },
+
+  // --- family circle (Phase 4d) ---
+  circle_create(u, b) {
+    const name = clean(b.name, 60).trim() || 'My Family'; if (circlesFor(u).length >= 10) throw new Error('Too many circles');
+    const c = { id: id(), name, owner: u, members: [u] };
+    db.circles[c.id] = c; save();
+    return { ok: true, circle: circleView(c) };
+  },
+  circle_invite(u, b) {
+    const c = db.circles[String(b.circleId || '')]; if (!c) throw new Error('No such circle');
+    if (!c.members.includes(u)) throw new Error('Not a member of this circle');
+    const to = String(b.to || '').toLowerCase(); if (!getUser(to)) throw new Error('No such user');
+    if (c.members.includes(to)) throw new Error('Already a member');
+    if (!friendsOf(u).includes(to)) throw new Error('You can only invite friends to a family circle');
+    if (db.circleInvites.some(i => i.circleId === c.id && i.to === to)) throw new Error('Already invited');
+    db.circleInvites.push({ circleId: c.id, from: u, to, ts: Date.now() }); save();
+    push(to, { t: 'circle_invite', circleId: c.id, circleName: c.name, from: u });
+    return { ok: true };
+  },
+  circle_invites_mine(u) {
+    const mine = db.circleInvites.filter(i => i.to === u).map(i => ({ ...i, circleName: (db.circles[i.circleId] || {}).name || '' }));
+    return { ok: true, list: mine };
+  },
+  circle_accept(u, b) {
+    const circleId = String(b.circleId || '');
+    const idx = db.circleInvites.findIndex(i => i.circleId === circleId && i.to === u); if (idx < 0) throw new Error('No such invite');
+    const c = db.circles[circleId]; if (!c) { db.circleInvites.splice(idx, 1); save(); throw new Error('That circle no longer exists'); }
+    db.circleInvites.splice(idx, 1); if (!c.members.includes(u)) c.members.push(u); save();
+    return { ok: true, circle: circleView(c) };
+  },
+  circle_decline(u, b) {
+    const circleId = String(b.circleId || '');
+    db.circleInvites = db.circleInvites.filter(i => !(i.circleId === circleId && i.to === u)); save();
+    return { ok: true };
+  },
+  circle_leave(u, b) {
+    const c = db.circles[String(b.circleId || '')]; if (!c) return { ok: true };
+    c.members = c.members.filter(m => m !== u);
+    if (c.owner === u) c.owner = c.members[0] || null;
+    if (!c.members.length) delete db.circles[c.id];
+    save();
+    return { ok: true };
+  },
+  circle_remove_member(u, b) {
+    const c = db.circles[String(b.circleId || '')]; if (!c) throw new Error('No such circle');
+    if (c.owner !== u) throw new Error('Only the circle owner can remove members');
+    const who = String(b.who || '').toLowerCase(); if (who === u) throw new Error('Use leave instead');
+    c.members = c.members.filter(m => m !== who); save();
+    return { ok: true, circle: circleView(c) };
+  },
+  circles_mine(u) { return { ok: true, list: circlesFor(u).map(circleView) }; },
+  circle_location_update(u, b) {
+    const lat = Number(b.lat), lng = Number(b.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) throw new Error('Invalid coordinates');
+    const usr = getUser(u); const loc = { lat, lng, ts: Date.now() };
+    usr.lastLocation = loc; save();
+    pushCircleLocation(u, loc);
+    return { ok: true };
+  },
 };
 
 // ---------- HTTP ----------
