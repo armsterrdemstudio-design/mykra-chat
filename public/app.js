@@ -11,6 +11,7 @@ const S = {
   statusMine: [], statusFeed: [], statusViewing: null,
   circleList: [], circleInvitesMine: [], circleSub: 'mine', sharingLocation: false,
   liveList: [], myStream: null, liveSub: 'watch',
+  sessionsMine: [],
 };
 let geoWatchId = null, lastLocSent = 0;
 // live streaming WebRTC state (Phase 4e) - kept outside S since it holds live objects (RTCPeerConnection,
@@ -107,7 +108,9 @@ function renderTab() {
     view.innerHTML = `<div class="profilebox"><h2>@${esc(S.me)}</h2><p>Wallet balance: R${(S.balance / 100).toFixed(2)}</p>
       <button data-a="pinUI">${S.hasPin ? 'Change payment PIN' : 'Set up payment PIN'}</button>
       <button data-a="logout">Log out</button>
-      </div>`;
+      </div>
+      <div class="profilebox"><h3>Devices &amp; sessions</h3><div class="list" id="sessionsList"><p class="mute">Loading...</p></div></div>`;
+    act({ t: 'sessions_mine' }).then(j => { if (j.ok) { S.sessionsMine = j.list; renderSessionsList(); } });
   } else if (S.tab === 'shops') {
     renderShops(view);
   } else if (S.tab === 'rides') {
@@ -124,6 +127,11 @@ function renderTab() {
 }
 
 function money(c) { return 'R' + (c / 100).toFixed(2); }
+
+function renderSessionsList() {
+  const el = $('#sessionsList'); if (!el) return;
+  el.innerHTML = S.sessionsMine.map(s => `<div class="row"><div>${esc(s.device) || 'Unknown device'}${s.current ? ' <b>(this device)</b>' : ''}<br><small class="mute">Last active ${timeAgo(s.lastActive)}</small></div>${s.current ? '' : `<button data-a="sessionRevokeUI" data-id="${esc(s.publicId)}">Log out</button>`}</div>`).join('') || '<p class="mute">No sessions found.</p>';
+}
 
 function timeAgo(ts) {
   const mins = Math.floor((Date.now() - ts) / 60000);
@@ -517,6 +525,11 @@ const A = {
     });
   },
   logout: async () => { await act({ t: 'logout' }); location.reload(); },
+  sessionRevokeUI: async el => {
+    const j = await act({ t: 'sessions_revoke', publicId: el.dataset.id }); if (!j.ok) { alert(j.error); return; }
+    if (j.wasCurrent) { location.reload(); return; }
+    S.sessionsMine = S.sessionsMine.filter(s => s.publicId !== el.dataset.id); renderSessionsList(); toast('Device logged out');
+  },
 
   verifyStartUI: () => {
     modal('Verify your ID', '<input id="vname" placeholder="Full name as on your ID">', 'Verify', async () => {

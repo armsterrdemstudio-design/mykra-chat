@@ -69,7 +69,19 @@ function startSession(user, meta) {
   SESS.set(sid, { user, created: Date.now(), lastActive: Date.now(), publicId: id(), meta: meta || {} });
   return sid;
 }
-function endSession(sid) { SESS.delete(sid); for (const s of streams.get(SESS.get(sid)?.user) || []) {} }
+function deviceLabel(ua) {
+  ua = String(ua || '');
+  const os = /iphone/i.test(ua) ? 'iPhone' : /ipad/i.test(ua) ? 'iPad' : /android/i.test(ua) ? 'Android' : /windows/i.test(ua) ? 'Windows' : /macintosh|mac os/i.test(ua) ? 'Mac' : /linux/i.test(ua) ? 'Linux' : 'Unknown device';
+  const browser = /edg\//i.test(ua) ? 'Edge' : /chrome\//i.test(ua) ? 'Chrome' : /firefox\//i.test(ua) ? 'Firefox' : /safari\//i.test(ua) ? 'Safari' : '';
+  return browser ? `${browser} on ${os}` : os;
+}
+function endSession(sid) {
+  const s = SESS.get(sid); if (!s) return;
+  SESS.delete(sid);
+  // also force-close any live SSE connection that was opened under this specific session, so a revoked
+  // device stops receiving live updates immediately rather than only on its next API call
+  for (const res of streams.get(s.user) || []) if (res.__sid === sid) { try { res.end(); } catch {} }
+}
 function parseCookies(req) {
   const h = req.headers.cookie; if (!h) return {};
   const out = {};
@@ -318,6 +330,18 @@ const ACTIONS = {
   },
   logout(u, b, sendSid, sid) { endSession(sid); return { ok: true }; },
   whoami(u) { return { ok: true, me: u }; },
+  sessions_mine(u, b, sendSid, sid) {
+    const list = [];
+    for (const [s, data] of SESS.entries()) if (data.user === u) list.push({ publicId: data.publicId, device: deviceLabel(data.meta.ua), ip: data.meta.ip || '', created: data.created, lastActive: data.lastActive, current: s === sid });
+    list.sort((a, b2) => b2.lastActive - a.lastActive);
+    return { ok: true, list };
+  },
+  sessions_revoke(u, b, sendSid, sid) {
+    const target = [...SESS.entries()].find(([s, data]) => data.user === u && data.publicId === String(b.publicId || ''));
+    if (!target) throw new Error('No such session');
+    endSession(target[0]);
+    return { ok: true, wasCurrent: target[0] === sid };
+  },
 
   // --- social ---
   friend_request(u, b) {
@@ -756,6 +780,7 @@ const server = http.createServer(async (req, res) => {
     const u = userFor(req); if (!u) { res.writeHead(401); return res.end(); }
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
     res.write(`data: ${JSON.stringify(initPayload(u))}\n\n`);
+    res.__sid = sidFor(req);
     if (!streams.has(u)) streams.set(u, new Set()); streams.get(u).add(res);
     const keepalive = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 20000);
     req.on('close', () => { clearInterval(keepalive); const set = streams.get(u); if (set) { set.delete(res); if (!set.size) streams.delete(u); } });
