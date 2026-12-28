@@ -329,7 +329,7 @@ const ACTIONS = {
   login(u, b, sendSid, sid, meta) {
     const name = String(b.username || '').trim().toLowerCase();
     if (!hit('login:' + name, 10, 60e3)) throw new Error('Too many attempts, slow down');
-    const usr = getUser(name); if (!usr || !verifyPassword(String(b.password || ''), usr.pass)) throw new Error('Wrong username or password');
+    const usr = getUser(name); if (!usr || usr.deleted || !verifyPassword(String(b.password || ''), usr.pass)) throw new Error('Wrong username or password');
     audit('login', { user: name });
     sendSid(startSession(name, meta));
     return { ok: true, me: name };
@@ -397,8 +397,9 @@ const ACTIONS = {
   report_submit(u, b) {
     const targetType = String(b.targetType || '');
     if (!['user', 'message', 'status', 'shop', 'ride', 'stream'].includes(targetType)) throw new Error('Invalid report type');
-    const targetId = String(b.targetId || '').trim(); if (!targetId) throw new Error('Nothing to report');
-    if (targetType === 'user' && targetId.toLowerCase() === u) throw new Error('You can\'t report yourself');
+    let targetId = String(b.targetId || '').trim(); if (!targetId) throw new Error('Nothing to report');
+    if (targetType === 'user') targetId = targetId.toLowerCase(); // usernames are keyed lowercase everywhere else (friends, blocks, suspension) - keep reports consistent
+    if (targetType === 'user' && targetId === u) throw new Error('You can\'t report yourself');
     const reason = clean(b.reason, 200); if (!reason) throw new Error('Please give a reason');
     if (!hit('report:' + u, 20, 60 * 60e3)) throw new Error('Too many reports right now, try again later');
     const rid = id();
@@ -437,6 +438,93 @@ const ACTIONS = {
     if (!isAdmin(u)) throw new Error('Not authorized');
     const target = String(b.username || '').toLowerCase().trim(); const tu = db.users[target]; if (!tu) throw new Error('No such user');
     tu.suspended = false; save(); audit('user_unsuspend', { by: u, target });
+    return { ok: true };
+  },
+
+  // --- POPIA data export & account deletion (Phase 5c) ---
+  // "Right of access" + "right to erasure", South Africa's POPIA equivalent of GDPR Art. 15/17. The export
+  // is a straight JSON dump of everything this account's data touches - no separate download/file pipeline
+  // needed since the client turns the JSON into a downloadable file in the browser. Two honest, documented
+  // scope limits: (1) full wallet transaction *history* isn't included because this prototype only ever
+  // persisted a running balance, not a transaction ledger - see "wallet-ledger persistence hardening" on the
+  // README's still-to-rebuild list; this export gives the current balance only. (2) the internal audit log
+  // (audit.log) is a security/ops record, never user-facing, and is deliberately left out of a self-service
+  // export - same as it's left out of every other view in this app.
+  data_export(u) {
+    const usr = getUser(u);
+    const rooms = Object.values(db.rooms).filter(r => r.members.includes(u))
+      .map(r => ({ id: r.id, kind: r.kind, name: r.name, members: r.members, messages: r.msgs }));
+    const reportsFiled = Object.values(db.reports).filter(r => r.reporter === u);
+    // Reports where this account was the target are included so the person can see what was reported about
+    // them, but the reporter's identity is withheld - POPIA permits withholding third-party personal data
+    // from a subject access request, and protecting reporters from retaliation is exactly that case.
+    const reportsAboutMe = Object.values(db.reports).filter(r => r.targetType === 'user' && r.targetId === u)
+      .map(r => ({ reason: r.reason, note: r.note, status: r.status, createdAt: r.createdAt, resolution: r.resolution }));
+    const sessions = [...SESS.entries()].filter(([, d]) => d.user === u)
+      .map(([, d]) => ({ device: deviceLabel(d.meta.ua), ip: d.meta.ip || '', created: d.created, lastActive: d.lastActive }));
+    return {
+      ok: true,
+      exportedAt: Date.now(),
+      profile: { username: usr.username, created: usr.created, bio: usr.bio, photo: usr.photo, hasPin: !!usr.pin, verifyTier: usr.verifyTier || 0, suspended: !!usr.suspended },
+      wallet: { balanceCents: bank.balance(A(u)), note: 'Current balance only - this prototype does not yet persist a per-transaction wallet history (see README).' },
+      friends: friendsOf(u), blocked: blocksOf(u),
+      friendRequests: { incoming: db.pending.filter(p => p.to === u).map(p => p.from), outgoing: db.pending.filter(p => p.from === u).map(p => p.to) },
+      chats: rooms,
+      shop: (() => { const s = Object.values(db.shops).find(x => x.owner === u); return s ? shopView(s, u) : null; })(),
+      orders: ordersFor(u),
+      rides: ridesFor(u),
+      statuses: Object.values(db.statuses).filter(s => s.owner === u),
+      circles: circlesFor(u).map(circleView),
+      circleInvites: { incoming: db.circleInvites.filter(i => i.to === u), outgoing: db.circleInvites.filter(i => i.from === u) },
+      sessions,
+      reportsFiled, reportsAboutMe,
+      notIncluded: ['live call signaling (not persisted - ephemeral)', 'live stream signaling (not persisted - ephemeral)', 'internal security audit log (not user-facing anywhere in this app)'],
+    };
+  },
+  data_delete(u, b) {
+    const usr = getUser(u);
+    if (String(b.confirm || '') !== 'DELETE') throw new Error('Type DELETE to confirm account deletion');
+    if (!verifyPassword(String(b.password || ''), usr.pass)) throw new Error('Wrong password');
+    // Block deletion while money or an in-progress transaction is attached to the account - the same
+    // reasoning as every escrow safeguard elsewhere in this app: better to ask the person to resolve it
+    // first than to silently strand funds or leave a counterparty's order/ride dangling.
+    if (bank.balance(A(u)) !== 0) throw new Error('Please withdraw your wallet balance to R0 before deleting your account');
+    const ORDER_TERMINAL = ['completed', 'rejected', 'cancelled'], RIDE_TERMINAL = ['completed', 'cancelled'];
+    if (Object.values(db.orders).some(o => (o.buyer === u || o.shopOwner === u) && !ORDER_TERMINAL.includes(o.status))) throw new Error('You have an order still in progress - please wait for it to finish or cancel it first');
+    if (Object.values(db.rides).some(r => (r.rider === u || r.driver === u) && !RIDE_TERMINAL.includes(r.status))) throw new Error('You have a ride still in progress - please wait for it to finish or cancel it first');
+
+    // Leave every circle (reusing the same ownership-transfer-or-delete logic as circle_leave).
+    for (const c of circlesFor(u)) {
+      c.members = c.members.filter(m => m !== u);
+      if (c.owner === u) c.owner = c.members[0] || null;
+      if (!c.members.length) delete db.circles[c.id];
+    }
+    db.circleInvites = db.circleInvites.filter(i => i.from !== u && i.to !== u);
+    // Close the shop (deletion is already blocked above while any order against it is in progress).
+    const shop = Object.values(db.shops).find(s => s.owner === u); if (shop) delete db.shops[shop.id];
+    // Drop statuses (these are 24h-ephemeral anyway).
+    for (const sid2 of Object.keys(db.statuses)) if (db.statuses[sid2].owner === u) delete db.statuses[sid2];
+    // Clear the social graph: friends, pending requests, blocks (both directions).
+    for (const other of Object.keys(db.friends)) db.friends[other] = (db.friends[other] || []).filter(x => x !== u);
+    delete db.friends[u];
+    db.pending = db.pending.filter(p => p.from !== u && p.to !== u);
+    for (const other of Object.keys(db.blocks)) db.blocks[other] = (db.blocks[other] || []).filter(x => x !== u);
+    delete db.blocks[u];
+    // Anonymize (never delete outright) reports this account filed or was the target of - retaining
+    // moderation history is a standard, documented carve-out from erasure for safety/compliance records.
+    for (const r of Object.values(db.reports)) {
+      if (r.reporter === u) r.reporter = '[deleted account]';
+      if (r.targetType === 'user' && r.targetId === u) r.targetId = '[deleted account]';
+    }
+    // Force-close every live session immediately, same mechanism as suspension/device revocation.
+    for (const [sid2, data] of [...SESS.entries()]) if (data.user === u) endSession(sid2);
+    // Scrub personal fields but keep the account key allocated (rooms/orders/rides elsewhere reference it
+    // by username) and make it permanently unable to log in or be found. A known, documented limitation:
+    // old chat messages/order history still show the plain username to the people who shared them with
+    // this account, rather than a "[deleted account]" placeholder everywhere in the UI - full tombstoning
+    // of every display surface is a larger client refactor not yet done.
+    Object.assign(usr, { pass: crypto.randomBytes(32).toString('hex'), pin: null, bio: '', photo: null, deleted: true, deletedAt: Date.now(), driverOnline: false, activeRide: null });
+    saveSync(); audit('data_delete', { user: u });
     return { ok: true };
   },
 

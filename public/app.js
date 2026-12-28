@@ -125,7 +125,11 @@ function renderTab() {
       <div class="profilebox"><h3>My reports</h3><p class="mute">Things you've reported, and how they were handled.</p><div class="list" id="reportsMineList"><p class="mute">Loading...</p></div></div>
       ${S.isAdmin ? `<div class="profilebox"><h3>Admin: moderation queue</h3>
         <div class="toolbar"><select id="queueFilter">${['', 'open', 'reviewed', 'actioned', 'dismissed'].map(v => `<option value="${v}" ${S.adminQueueFilter === v ? 'selected' : ''}>${v ? v[0].toUpperCase() + v.slice(1) : 'All'}</option>`).join('')}</select><button data-a="queueFilterApply">Filter</button></div>
-        <div class="list" id="adminQueueList"><p class="mute">Loading...</p></div></div>` : ''}`;
+        <div class="list" id="adminQueueList"><p class="mute">Loading...</p></div></div>` : ''}
+      <div class="profilebox"><h3>Your data</h3><p class="mute">Download a copy of everything this account holds about you, or permanently delete your account.</p>
+        <button data-a="dataExportUI">Download my data</button>
+        <button class="minor danger" data-a="dataDeleteUI">Delete my account</button>
+      </div>`;
     act({ t: 'sessions_mine' }).then(j => { if (j.ok) { S.sessionsMine = j.list; renderSessionsList(); } });
     act({ t: 'reports_mine' }).then(j => { if (j.ok) { S.reportsMine = j.list; renderReportsMineList(); } });
     if (S.isAdmin) loadAdminQueue();
@@ -569,6 +573,25 @@ const A = {
     });
   },
   logout: async () => { await act({ t: 'logout' }); location.reload(); },
+
+  dataExportUI: async () => {
+    const j = await act({ t: 'data_export' }); if (!j.ok) { alert(j.error); return; }
+    const blob = new Blob([JSON.stringify(j, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href = url; a.download = `rsa-chat-data-${S.me}.json`; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    toast('Your data has downloaded');
+  },
+  dataDeleteUI: () => {
+    modal('Delete your account', `<p class="mute">This permanently deletes your account. It cannot be undone. Your wallet balance must be R0 first, and you can't have an order or ride still in progress.</p>
+      <input id="delPassword" type="password" placeholder="Your password">
+      <input id="delConfirm" placeholder="Type DELETE to confirm">`, 'Delete my account', async () => {
+      const password = $('#delPassword').value, confirm = $('#delConfirm').value.trim();
+      const j = await act({ t: 'data_delete', password, confirm }); if (!j.ok) { alert(j.error); return false; }
+      alert('Your account has been deleted.'); location.reload(); return true;
+    });
+  },
+
   sessionRevokeUI: async el => {
     const j = await act({ t: 'sessions_revoke', publicId: el.dataset.id }); if (!j.ok) { alert(j.error); return; }
     if (j.wasCurrent) { location.reload(); return; }
