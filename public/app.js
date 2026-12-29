@@ -416,11 +416,20 @@ function renderRoom(id) {
   const r = S.rooms[id]; if (!r) { S.cur = null; return renderTab(); }
   const view = $('#view');
   const callBtns = r.kind === 'dm' ? `<button data-a="callStart" data-media="audio">Call</button><button data-a="callStart" data-media="video">Video</button>` : '';
-  view.innerHTML = `<div class="roomhead"><button data-a="back">&larr;</button><b>${esc(r.name || r.kind)}</b><span class="spacer"></span>${callBtns}</div>
+  view.innerHTML = `<div class="roomhead"><button data-a="back">&larr;</button><b>${esc(r.name || r.kind)}</b> <span id="e2eBadge" class="mute"></span><span class="spacer"></span>${callBtns}</div>
     <div class="log" id="log"></div>
     <div class="moneybar"><button data-a="sendMoneyUI">Send money</button> <button data-a="stickerPickerUI">Stickers</button></div>
     <form class="composer" id="composer"><input id="msgbox" placeholder="Message" autocomplete="off"><button>Send</button></form>`;
   act({ t: 'history', room: id }).then(j => { if (j.ok) j.list.forEach(appendMsg); });
+  if (r.kind === 'dm') updateE2EBadge(r);
+}
+
+async function updateE2EBadge(r) {
+  if (!e2e.ready) { const b = $('#e2eBadge'); if (b) b.innerHTML = `<button class="minor" data-a="e2eUnlockUI">🔓 Unlock encryption</button>`; return; }
+  const peer = r.members.find(x => x !== S.me);
+  const peerPub = await e2eGetPeerPublicKey(peer);
+  const b = $('#e2eBadge'); if (!b || S.cur !== r.id) return; // room may have changed while this was in flight
+  b.textContent = peerPub ? '🔒 Encrypted' : '';
 }
 
 // ---------------- calls (WebRTC signaling over SSE; see server.js for the Phase 4c scope note) ----------------
@@ -504,8 +513,27 @@ function appendMsg(m) {
     div.innerHTML = `<b>@${esc(m.from)}</b><div class="sticker">${stk ? esc(stk.emoji) : '❔'}</div>`;
     log.appendChild(div); log.scrollTop = log.scrollHeight; return;
   }
+  if (m.e2e) {
+    div.innerHTML = `<b>@${esc(m.from)}</b> <i class="mute">🔒 Decrypting...</i>`;
+    log.appendChild(div); log.scrollTop = log.scrollHeight;
+    decryptBubble(m, div);
+    return;
+  }
   div.innerHTML = `<b>@${esc(m.from)}</b> ${esc(m.text)}`;
   log.appendChild(div); log.scrollTop = log.scrollHeight;
+}
+
+// The "peer" for deriving the shared AES key is always the other member of this DM room, whichever
+// direction the message went - ECDH(myPriv, peerPub) === ECDH(peerPriv, myPub), so the same derivation
+// correctly decrypts both messages I sent and messages I received.
+async function decryptBubble(m, div) {
+  const room = S.rooms[S.cur];
+  const peer = room ? room.members.find(x => x !== S.me) : m.from;
+  const text = await e2eDecryptFrom(peer, m.ct, m.iv);
+  if (!div.isConnected) return; // the room changed before decryption finished
+  div.innerHTML = text === null
+    ? `<b>@${esc(m.from)}</b> <i class="mute">🔒 Could not decrypt this message on this device.</i>`
+    : `<b>@${esc(m.from)}</b> ${esc(text)}`;
 }
 
 // Several actions (order_place, ride_request) push an SSE event to the acting user before the HTTP
@@ -525,12 +553,132 @@ function modal(title, body, okLabel, onOk) {
   wrap.querySelector('[data-x="ok"]').onclick = async () => { const ok = await onOk(); if (ok !== false) wrap.remove(); };
 }
 
+// ---------------- end-to-end encryption for DMs (Phase 5d) ----------------
+// Real ECDH (P-256) key agreement + AES-256-GCM via the browser's native SubtleCrypto - no crypto library
+// of our own, and this server never sees plaintext or a private key in the clear. See README for the full
+// design and its honest limits (DMs only; no forward secrecy - a single long-term keypair per account, not
+// a Signal-style ratchet; the private key is cached per-browser in IndexedDB and recovered on a new
+// device/browser by re-deriving its wrapping key from the account password, which this server never holds).
+const E2E_DB_NAME = 'rsachat-e2e', E2E_STORE = 'keys';
+function e2eDbOpen() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(E2E_DB_NAME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(E2E_STORE);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function e2eDbGet(key) {
+  try {
+    const db = await e2eDbOpen();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(E2E_STORE, 'readonly'); const req = tx.objectStore(E2E_STORE).get(key);
+      req.onsuccess = () => resolve(req.result || null); req.onerror = () => reject(req.error);
+    });
+  } catch { return null; }
+}
+async function e2eDbSet(key, value) {
+  try {
+    const db = await e2eDbOpen();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(E2E_STORE, 'readwrite'); tx.objectStore(E2E_STORE).put(value, key);
+      tx.oncomplete = resolve; tx.onerror = () => reject(tx.error);
+    });
+  } catch { /* best-effort cache only - a failed write just means recovery falls back to the server's wrapped bundle next time */ }
+}
+function e2eB64(buf) { return btoa(String.fromCharCode(...new Uint8Array(buf))); }
+function e2eUnb64(s) { return Uint8Array.from(atob(s), c => c.charCodeAt(0)); }
+
+const e2e = { myPrivateKey: null, myPublicKeyB64: null, ready: false, peerPubCache: new Map(), aesKeyCache: new Map() };
+
+async function e2eDeriveWrapKey(username, password, saltB64) {
+  const baseKey = await crypto.subtle.importKey('raw', new TextEncoder().encode(username + ':' + password), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: e2eUnb64(saltB64), iterations: 150000, hash: 'SHA-256' }, baseKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+// Sets up this device for E2E: loads a cached private key if this browser already has one; otherwise, if
+// a password is available (a fresh login/register, or an explicit "unlock" prompt), tries to recover the
+// account's existing key from the server's password-wrapped bundle (a new device, same account); and only
+// generates a brand-new keypair if the account genuinely has none yet. It deliberately never silently
+// generates a replacement keypair when a bundle exists but fails to unwrap (wrong password) - that would
+// orphan every peer who already has the real public key. Returns true if E2E is ready to use afterwards.
+async function ensureE2EKeys(username, password) {
+  const cacheKey = username.toLowerCase();
+  try {
+    const cached = await e2eDbGet(cacheKey);
+    if (cached && cached.privateKeyJwk && cached.pub) {
+      e2e.myPrivateKey = await crypto.subtle.importKey('jwk', cached.privateKeyJwk, { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey']);
+      e2e.myPublicKeyB64 = cached.pub; e2e.ready = true; return true;
+    }
+    if (!password) { e2e.ready = false; return false; } // nothing cached on this device/browser, and nothing to recover with
+    const bundle = await act({ t: 'e2e_get_my_wrapped' });
+    if (bundle.ok && bundle.wrapped && bundle.pub) {
+      const wrapKey = await e2eDeriveWrapKey(cacheKey, password, bundle.wrapped.salt);
+      const ptBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: e2eUnb64(bundle.wrapped.iv) }, wrapKey, e2eUnb64(bundle.wrapped.ct));
+      const privateKeyJwk = JSON.parse(new TextDecoder().decode(ptBuf));
+      e2e.myPrivateKey = await crypto.subtle.importKey('jwk', privateKeyJwk, { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey']);
+      e2e.myPublicKeyB64 = bundle.pub; e2e.ready = true;
+      await e2eDbSet(cacheKey, { privateKeyJwk, pub: bundle.pub });
+      return true;
+    }
+    // Genuinely first time: no local cache, no server bundle. Generate a real new keypair.
+    const pair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey']);
+    const pub = e2eB64(await crypto.subtle.exportKey('raw', pair.publicKey));
+    const privateKeyJwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const wrapKey = await e2eDeriveWrapKey(cacheKey, password, e2eB64(salt));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, wrapKey, new TextEncoder().encode(JSON.stringify(privateKeyJwk)));
+    const j = await act({ t: 'e2e_set_keys', pub, wrappedCt: e2eB64(ct), wrappedIv: e2eB64(iv), salt: e2eB64(salt) });
+    if (!j.ok) { e2e.ready = false; return false; }
+    e2e.myPrivateKey = pair.privateKey; e2e.myPublicKeyB64 = pub; e2e.ready = true;
+    await e2eDbSet(cacheKey, { privateKeyJwk, pub });
+    return true;
+  } catch (err) {
+    console.warn('E2E key setup failed (likely a wrong password while unlocking) - messages will fall back to unencrypted.', err);
+    e2e.ready = false; return false;
+  }
+}
+
+async function e2eGetPeerPublicKey(username) {
+  const key = username.toLowerCase();
+  if (e2e.peerPubCache.has(key)) return e2e.peerPubCache.get(key);
+  const j = await act({ t: 'e2e_get_keys', username: key });
+  if (!j.ok || !j.pub) { e2e.peerPubCache.set(key, null); return null; }
+  const pubKey = await crypto.subtle.importKey('raw', e2eUnb64(j.pub), { name: 'ECDH', namedCurve: 'P-256' }, true, []);
+  e2e.peerPubCache.set(key, pubKey);
+  return pubKey;
+}
+async function e2eSharedKeyWith(username) {
+  const key = username.toLowerCase();
+  if (e2e.aesKeyCache.has(key)) return e2e.aesKeyCache.get(key);
+  if (!e2e.ready) return null;
+  const peerPub = await e2eGetPeerPublicKey(key); if (!peerPub) return null;
+  const aesKey = await crypto.subtle.deriveKey({ name: 'ECDH', public: peerPub }, e2e.myPrivateKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  e2e.aesKeyCache.set(key, aesKey);
+  return aesKey;
+}
+async function e2eEncryptFor(username, text) {
+  const aesKey = await e2eSharedKeyWith(username); if (!aesKey) return null;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ctBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, new TextEncoder().encode(text));
+  return { ct: e2eB64(ctBuf), iv: e2eB64(iv) };
+}
+async function e2eDecryptFrom(username, ct, iv) {
+  try {
+    const aesKey = await e2eSharedKeyWith(username); if (!aesKey) return null;
+    const ptBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: e2eUnb64(iv) }, aesKey, e2eUnb64(ct));
+    return new TextDecoder().decode(ptBuf);
+  } catch { return null; }
+}
+
 async function doAuth(e) {
   e.preventDefault();
   const username = $('#ln').value.trim(), password = $('#lp').value;
   const j = await act({ t: S.mode, username, password });
   if (!j.ok) { $('#autherr').textContent = j.error; return; }
   S.me = j.me; $('#autherr').textContent = ''; showApp();
+  ensureE2EKeys(username, password); // fire-and-forget - doesn't block getting into the app
 }
 
 const A = {
@@ -596,6 +744,15 @@ const A = {
     const j = await act({ t: 'sessions_revoke', publicId: el.dataset.id }); if (!j.ok) { alert(j.error); return; }
     if (j.wasCurrent) { location.reload(); return; }
     S.sessionsMine = S.sessionsMine.filter(s => s.publicId !== el.dataset.id); renderSessionsList(); toast('Device logged out');
+  },
+
+  e2eUnlockUI: () => {
+    modal('Unlock encryption', '<p class="mute">This is a new device/browser for end-to-end encrypted chats. Enter your password to unlock your existing encryption key.</p><input id="e2ePass" type="password" placeholder="Password">', 'Unlock', async () => {
+      const ok = await ensureE2EKeys(S.me, $('#e2ePass').value);
+      if (!ok) { alert('Wrong password, or encryption could not be unlocked.'); return false; }
+      if (S.cur) renderRoom(S.cur);
+      toast('Encryption unlocked on this device'); return true;
+    });
   },
 
   reportUI: el => {
@@ -838,7 +995,14 @@ document.addEventListener('submit', async e => {
   if (e.target.id === 'authform') return A.auth(e);
   if (e.target.id !== 'composer') return; e.preventDefault();
   const box = $('#msgbox'); const text = box.value.trim(); if (!text || !S.cur) return;
-  box.value = ''; act({ t: 'msg', room: S.cur, text });
+  box.value = '';
+  const room = S.rooms[S.cur];
+  if (room && room.kind === 'dm') {
+    const peer = room.members.find(x => x !== S.me);
+    const cipher = await e2eEncryptFor(peer, text);
+    if (cipher) { act({ t: 'msg', room: S.cur, cipher }); return; }
+  }
+  act({ t: 'msg', room: S.cur, text }); // falls back to plaintext if E2E isn't ready yet or the peer hasn't set up encryption
 });
 
 // Try an existing session first (a cookie from an earlier visit), so a refresh doesn't force a re-login.
@@ -846,4 +1010,5 @@ act({ t: 'whoami' }).then(j => {
   if (!j.ok) return;
   if (j.suspended) { showSuspendedScreen('Your account has been suspended. Contact support if you think this is a mistake.'); return; }
   S.me = j.me; showApp();
+  ensureE2EKeys(j.me, null); // only tries this browser's local key cache - no password available on a resumed session
 });

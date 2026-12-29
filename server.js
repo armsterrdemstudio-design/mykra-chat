@@ -320,7 +320,7 @@ const ACTIONS = {
     if (pw.length < 8) throw new Error('Password must be at least 8 characters');
     if (!hit('register', 100, 60 * 60e3)) throw new Error('Too many sign-ups right now, try again later');
     const key = name.toLowerCase();
-    db.users[key] = { username: name, pass: hashPassword(pw), created: Date.now(), bio: '', photo: null, pin: null, verifyTier: 0, driverOnline: false, activeRide: null, suspended: false };
+    db.users[key] = { username: name, pass: hashPassword(pw), created: Date.now(), bio: '', photo: null, pin: null, verifyTier: 0, driverOnline: false, activeRide: null, suspended: false, e2ePub: null, e2eWrapped: null };
     if (WELCOME_BONUS) bank.credit(A(key), WELCOME_BONUS, 'demo welcome bonus');
     saveSync(); audit('register', { user: key });
     sendSid(startSession(key, meta));
@@ -523,7 +523,7 @@ const ACTIONS = {
     // old chat messages/order history still show the plain username to the people who shared them with
     // this account, rather than a "[deleted account]" placeholder everywhere in the UI - full tombstoning
     // of every display surface is a larger client refactor not yet done.
-    Object.assign(usr, { pass: crypto.randomBytes(32).toString('hex'), pin: null, bio: '', photo: null, deleted: true, deletedAt: Date.now(), driverOnline: false, activeRide: null });
+    Object.assign(usr, { pass: crypto.randomBytes(32).toString('hex'), pin: null, bio: '', photo: null, deleted: true, deletedAt: Date.now(), driverOnline: false, activeRide: null, e2ePub: null, e2eWrapped: null });
     saveSync(); audit('data_delete', { user: u });
     return { ok: true };
   },
@@ -554,6 +554,15 @@ const ACTIONS = {
   msg(u, b) {
     const r = roomFor(u, b.room);
     if (!hit('msg:' + u, 20, 10000)) throw new Error('Slow down a little');
+    if (b.cipher && typeof b.cipher === 'object') {
+      // End-to-end encrypted DM content (Phase 5d) - this server stores and relays ciphertext only, and
+      // never sees the plaintext or either party's private key. Only possible in 1:1 DMs for now; group
+      // E2E needs per-member fan-out encryption, a separate, larger feature (see README).
+      if (r.kind !== 'dm') throw new Error('End-to-end encryption is only available in direct messages right now');
+      const ct = clean(b.cipher.ct, 12000), iv = clean(b.cipher.iv, 64);
+      if (!ct || !iv) throw new Error('Malformed encrypted message');
+      const m = post(r.id, u, '', { e2e: true, ct, iv }); return { ok: true, msg: m };
+    }
     const text = clean(b.text, 4000).trim(); if (!text) throw new Error('Empty message');
     const m = post(r.id, u, text); return { ok: true, msg: m };
   },
@@ -582,6 +591,30 @@ const ACTIONS = {
   profile(u, b) {
     const name = String(b.who || u).toLowerCase(); const usr = getUser(name); if (!usr) throw new Error('No such user');
     return { username: usr.username, bio: usr.bio || '', areFriends: areFriends(u, name) };
+  },
+
+  // --- end-to-end encryption key management (Phase 5d) ---
+  // Real client-side ECDH (P-256) + AES-256-GCM via the browser's native Web Crypto API, no crypto library
+  // of our own. This server only ever stores and relays two things it cannot read: (1) each account's
+  // PUBLIC key (not secret - it's a directory, like a phonebook), and (2) that same account's PRIVATE key,
+  // but encrypted ("wrapped") client-side with a key derived from the account's own password, which this
+  // server never has - that wrapping is solely so a second device can recover the identical private key (by
+  // re-deriving the wrap key from the password the person types to log in there) and keep decrypting the
+  // same conversations, without the server ever holding the plaintext private key even transiently.
+  e2e_set_keys(u, b) {
+    const pub = clean(b.pub, 400); if (!pub) throw new Error('Missing public key');
+    const wrappedCt = clean(b.wrappedCt, 4000), wrappedIv = clean(b.wrappedIv, 64), salt = clean(b.salt, 64);
+    if (!wrappedCt || !wrappedIv || !salt) throw new Error('Missing wrapped key material');
+    const usr = getUser(u); usr.e2ePub = pub; usr.e2eWrapped = { ct: wrappedCt, iv: wrappedIv, salt }; save();
+    return { ok: true };
+  },
+  e2e_get_keys(u, b) {
+    const name = String(b.username || '').toLowerCase(); const usr = getUser(name); if (!usr) throw new Error('No such user');
+    return { ok: true, pub: usr.e2ePub || null };
+  },
+  e2e_get_my_wrapped(u) {
+    const usr = getUser(u);
+    return { ok: true, pub: usr.e2ePub || null, wrapped: usr.e2eWrapped || null };
   },
 
   // --- KYC: a demo-mode instant verification tier, gating rides/shops/driving/big orders. A real
