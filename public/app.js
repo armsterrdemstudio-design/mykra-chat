@@ -6,6 +6,7 @@ const S = {
   me: null, mode: 'login', tab: 'chats', rooms: {}, cur: null, friends: [], incoming: [], outgoing: [], balance: 0, hasPin: false,
   verifyTier: 0, myShop: null, ordersAsBuyer: [], ordersAsSeller: [],
   shopSub: 'browse', shopList: [], shopDetail: null, cart: {}, shopQuery: '', shopCategory: '',
+  storefrontMeta: null,
   driverOnline: false, ridesAsRider: [], ridesAsDriver: [], ridesAvailable: [], rideSub: 'request',
   stickerCatalog: null,
   statusMine: [], statusFeed: [], statusViewing: null,
@@ -333,18 +334,32 @@ function renderShops(view) {
       <input id="shq" placeholder="Search shops" value="${esc(S.shopQuery)}">
       <select id="shcat"><option value="">All categories</option>${['food', 'grocery', 'retail', 'other'].map(c => `<option value="${c}" ${S.shopCategory === c ? 'selected' : ''}>${c}</option>`).join('')}</select>
       <button data-a="shopSearch">Search</button></div>
-      <div class="list" id="shoplist">${S.shopList.length ? S.shopList.map(s => `<div class="row" data-a="shopOpenDetail" data-id="${esc(s.id)}"><b>${esc(s.name)}</b><small class="mute">${esc(s.category)}</small></div>`).join('') : '<p class="mute">Search for a shop above.</p>'}</div>`;
+      <div class="list" id="shoplist">${S.shopList.length ? S.shopList.map(s => `<div class="row storefront-row" data-a="shopOpenDetail" data-id="${esc(s.id)}" style="--accent:${esc(s.accent)}"><span class="storefront-dot"></span><div><b>${s.banner ? esc(s.banner) + ' ' : ''}${esc(s.name)}</b><br><small class="mute">${esc(s.category)}${s.tagline ? ' · ' + esc(s.tagline) : ''}</small></div></div>`).join('') : '<p class="mute">Search for a shop above.</p>'}</div>`;
   } else if (S.shopSub === 'mine') {
+    if (!S.storefrontMeta) { act({ t: 'storefront_meta' }).then(j => { if (j.ok) { S.storefrontMeta = j; renderTab(); } }); }
+    const meta = S.storefrontMeta || { templates: ['classic'], colors: ['#6366f1'] };
     if (!S.myShop) {
       view.innerHTML = subs + `<div class="profilebox"><h3>Open your shop</h3>
         <input id="shname" placeholder="Shop name">
         <select id="shcat2">${['food', 'grocery', 'retail', 'other'].map(c => `<option value="${c}">${c}</option>`).join('')}</select>
+        <select id="shtemplate">${meta.templates.map(t => `<option value="${esc(t)}">${esc(t[0].toUpperCase() + t.slice(1))} template</option>`).join('')}</select>
+        <div class="toolbar">${meta.colors.map(c => `<button type="button" class="colorswatch" data-a="shopPickColor" data-target="shaccent" data-color="${esc(c)}" style="background:${esc(c)}"></button>`).join('')}</div>
+        <input id="shaccent" type="hidden" value="${esc(meta.colors[0])}">
+        <input id="shtagline" placeholder="Tagline (optional)" maxlength="100">
+        <input id="shbanner" placeholder="Banner emoji (optional)" maxlength="8">
         <button data-a="shopOpenUI">Open shop</button></div>`;
     } else {
       const s = S.myShop;
-      view.innerHTML = subs + `<div class="profilebox"><h2>${esc(s.name)}</h2><p class="mute">${esc(s.category)}${s.suspended ? ' — suspended' : ''}</p>
+      view.innerHTML = subs + storefrontBannerHTML(s, true) + `<div class="profilebox"><p class="mute">${esc(s.category)}${s.suspended ? ' — suspended' : ''}</p>
         <div class="toolbar"><input id="itname" placeholder="Item name"><input id="itprice" placeholder="Price (R)" type="number" step="0.01"><button data-a="itemAddUI">Add item</button></div>
-        <div class="list">${s.items.length ? s.items.map(i => `<div class="row"><b>${esc(i.name)}</b><span>${money(i.priceCents)}</span><button data-a="itemRemoveUI" data-id="${esc(i.id)}">Remove</button></div>`).join('') : '<p class="mute">No items yet.</p>'}</div></div>`;
+        <div class="list">${s.items.length ? s.items.map(i => `<div class="row"><b>${esc(i.name)}</b><span>${money(i.priceCents)}</span><button data-a="itemRemoveUI" data-id="${esc(i.id)}">Remove</button></div>`).join('') : '<p class="mute">No items yet.</p>'}</div></div>
+        <div class="profilebox"><h3>Customize storefront</h3>
+        <select id="shtemplate2">${meta.templates.map(t => `<option value="${esc(t)}" ${s.template === t ? 'selected' : ''}>${esc(t[0].toUpperCase() + t.slice(1))} template</option>`).join('')}</select>
+        <div class="toolbar">${meta.colors.map(c => `<button type="button" class="colorswatch ${s.accent === c ? 'selected' : ''}" data-a="shopPickColor" data-target="shaccent2" data-color="${esc(c)}" style="background:${esc(c)}"></button>`).join('')}</div>
+        <input id="shaccent2" type="hidden" value="${esc(s.accent)}">
+        <input id="shtagline2" placeholder="Tagline" maxlength="100" value="${esc(s.tagline)}">
+        <input id="shbanner2" placeholder="Banner emoji" maxlength="8" value="${esc(s.banner)}">
+        <button data-a="shopSaveTemplateUI">Save look</button></div>`;
     }
   } else if (S.shopSub === 'orders') {
     const sellerRows = S.ordersAsSeller.map(o => orderRowHTML(o, true)).join('') || '<p class="mute">No orders on your shop yet.</p>';
@@ -364,11 +379,27 @@ function orderRowHTML(o, asSeller) {
   return `<div class="row"><div><b>${esc(o.shopName)}</b> &mdash; ${lines}<br><small class="mute">${money(o.total)} &middot; ${esc(o.status)}</small></div><div>${btns}</div></div>`;
 }
 
+// Tier 1 storefront customization: a themed banner driven entirely by data the server has already
+// validated against a fixed safe set (template name, accent color) - no custom markup or script ever runs
+// here, which is exactly what keeps this tier simple and needs-no-sandbox (unlike Tier 2, custom HTML/JS).
+function storefrontBannerHTML(s, ownerView) {
+  const head = ownerView ? '' : `<div class="roomhead"><button data-a="shopDetailBack">&larr;</button><span class="spacer"></span></div>`;
+  const title = `${s.banner ? esc(s.banner) + ' ' : ''}${esc(s.name)}`;
+  if (s.template === 'minimal') {
+    return `${head}<div class="storefront storefront-minimal" style="--accent:${esc(s.accent)}"><h2>${title}</h2>${s.tagline ? `<p class="mute">${esc(s.tagline)}</p>` : ''}</div>`;
+  }
+  if (s.template === 'bold') {
+    return `${head}<div class="storefront storefront-bold" style="--accent:${esc(s.accent)}"><div class="storefront-banner"><span class="storefront-emoji">${esc(s.banner || '🛍️')}</span><h2>${esc(s.name)}</h2>${s.tagline ? `<p>${esc(s.tagline)}</p>` : ''}</div></div>`;
+  }
+  // classic (default)
+  return `${head}<div class="storefront storefront-classic" style="--accent:${esc(s.accent)}"><div class="storefront-banner"><h2>${title}</h2>${s.tagline ? `<p class="mute">${esc(s.tagline)}</p>` : ''}</div></div>`;
+}
+
 function renderShopDetail(view) {
   const s = S.shopDetail; const cart = S.cart;
   const cartTotal = Object.entries(cart).reduce((sum, [id, qty]) => { const it = s.items.find(i => i.id === id); return sum + (it ? it.priceCents * qty : 0); }, 0);
-  view.innerHTML = `<div class="roomhead"><button data-a="shopDetailBack">&larr;</button><b>${esc(s.name)}</b></div>
-    <div class="list">${s.items.map(i => `<div class="row"><div><b>${esc(i.name)}</b>${i.desc ? `<br><small class="mute">${esc(i.desc)}</small>` : ''}</div><div>${money(i.priceCents)} <button data-a="cartAdd" data-id="${esc(i.id)}">+</button> ${cart[i.id] ? `<span>${cart[i.id]}</span> <button data-a="cartSub" data-id="${esc(i.id)}">-</button>` : ''}</div></div>`).join('') || '<p class="mute">This shop has no items yet.</p>'}</div>
+  view.innerHTML = storefrontBannerHTML(s, false) +
+    `<div class="list">${s.items.map(i => `<div class="row"><div><b>${esc(i.name)}</b>${i.desc ? `<br><small class="mute">${esc(i.desc)}</small>` : ''}</div><div>${money(i.priceCents)} <button data-a="cartAdd" data-id="${esc(i.id)}">+</button> ${cart[i.id] ? `<span>${cart[i.id]}</span> <button data-a="cartSub" data-id="${esc(i.id)}">-</button>` : ''}</div></div>`).join('') || '<p class="mute">This shop has no items yet.</p>'}</div>
     <div class="moneybar"><span>Cart: ${money(cartTotal)}</span> <button data-a="checkoutUI" ${cartTotal ? '' : 'disabled'}>Checkout</button></div>`;
 }
 
@@ -810,8 +841,18 @@ const A = {
   },
   shopOpenUI: async () => {
     const name = $('#shname').value.trim(); const category = $('#shcat2').value;
-    const j = await act({ t: 'shop_open', name, category }); if (!j.ok) { alert(j.error); return; }
+    const template = $('#shtemplate').value, accent = $('#shaccent').value, tagline = $('#shtagline').value.trim(), banner = $('#shbanner').value.trim();
+    const j = await act({ t: 'shop_open', name, category, template, accent, tagline, banner }); if (!j.ok) { alert(j.error); return; }
     S.myShop = j.shop; renderTab();
+  },
+  shopPickColor: el => {
+    const target = $('#' + el.dataset.target); if (target) target.value = el.dataset.color;
+    el.parentElement.querySelectorAll('.colorswatch').forEach(b => b.classList.toggle('selected', b === el));
+  },
+  shopSaveTemplateUI: async () => {
+    const template = $('#shtemplate2').value, accent = $('#shaccent2').value, tagline = $('#shtagline2').value.trim(), banner = $('#shbanner2').value.trim();
+    const j = await act({ t: 'shop_set_template', template, accent, tagline, banner }); if (!j.ok) { alert(j.error); return; }
+    S.myShop = j.shop; renderTab(); toast('Storefront updated');
   },
   itemAddUI: async () => {
     const name = $('#itname').value.trim(); const priceCents = Math.round(Number($('#itprice').value) * 100);

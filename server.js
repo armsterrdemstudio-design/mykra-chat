@@ -256,8 +256,21 @@ function push(name, ev) { for (const r of streams.get(name) || []) { try { r.wri
 const ORDER_FORWARD = { placed: ['accepted', 'rejected', 'cancelled'], accepted: ['preparing', 'cancelled'], preparing: ['ready', 'cancelled'], ready: ['out_for_delivery', 'completed'], out_for_delivery: ['completed'] };
 const ORDER_CANCELLABLE_BY_BUYER = ['placed', 'accepted', 'preparing'];
 const SHOP_CATEGORIES = ['food', 'grocery', 'retail', 'other'];
+// ---------- merchant storefronts: a 3-tier platform ----------
+// Tier 1 "template" (this is the default and the only tier built so far): a built-in layout + cosmetic
+// customization (accent color from a fixed safe palette, a tagline, a banner emoji) - no custom code, so
+// there is nothing to sandbox. Tier 2 "custom" and Tier 3 "api" are future, separate phases: a
+// merchant-authored HTML/JS storefront in a sandboxed, no-same-origin iframe with a postMessage bridge,
+// and an API-key-authenticated partner API for external systems, modeled loosely on a real marketplace
+// seller API (e.g. Takealot's). The underlying items/orders/escrow model is shared across all three tiers
+// unchanged - only how the storefront is presented/managed differs.
+const STOREFRONT_TEMPLATES = ['classic', 'bold', 'minimal'];
+const STOREFRONT_COLORS = STATUS_COLORS; // reuse the same safe, fixed color palette used for status updates
 function shopView(s, viewer) {
-  return { id: s.id, owner: s.owner, name: s.name, category: s.category, items: s.items, suspended: s.suspended, isOwner: viewer === s.owner };
+  return {
+    id: s.id, owner: s.owner, name: s.name, category: s.category, items: s.items, suspended: s.suspended, isOwner: viewer === s.owner,
+    tier: s.tier || 'template', template: s.template || 'classic', tagline: s.tagline || '', accent: s.accent || STOREFRONT_COLORS[0], banner: s.banner || '',
+  };
 }
 function ordersFor(u) {
   const asBuyer = Object.values(db.orders).filter(o => o.buyer === u).sort((a, b) => b.ts - a.ts);
@@ -633,11 +646,22 @@ const ACTIONS = {
     if (Object.values(db.shops).some(s => s.owner === u)) throw new Error('You already have a shop');
     const name = clean(b.name, 60).trim(); if (!name) throw new Error('Enter a shop name');
     const category = SHOP_CATEGORIES.includes(b.category) ? b.category : 'other';
-    const s = { id: id(), owner: u, name, category, items: [], suspended: false, created: Date.now() };
+    const template = STOREFRONT_TEMPLATES.includes(b.template) ? b.template : 'classic';
+    const accent = STOREFRONT_COLORS.includes(b.accent) ? b.accent : STOREFRONT_COLORS[0];
+    const s = { id: id(), owner: u, name, category, items: [], suspended: false, created: Date.now(), tier: 'template', template, accent, tagline: clean(b.tagline, 100).trim(), banner: clean(b.banner, 8).trim() };
     db.shops[s.id] = s; save(); return { ok: true, shop: shopView(s, u) };
   },
   shop_mine(u) {
     const s = Object.values(db.shops).find(x => x.owner === u); return { ok: true, shop: s ? shopView(s, u) : null };
+  },
+  storefront_meta() { return { ok: true, templates: STOREFRONT_TEMPLATES, colors: STOREFRONT_COLORS }; },
+  shop_set_template(u, b) {
+    const s = Object.values(db.shops).find(x => x.owner === u); if (!s) throw new Error('Open a shop first');
+    if (b.template !== undefined) { if (!STOREFRONT_TEMPLATES.includes(b.template)) throw new Error('No such template'); s.template = b.template; }
+    if (b.accent !== undefined) { if (!STOREFRONT_COLORS.includes(b.accent)) throw new Error('Pick one of the available accent colors'); s.accent = b.accent; }
+    if (b.tagline !== undefined) s.tagline = clean(b.tagline, 100).trim();
+    if (b.banner !== undefined) s.banner = clean(b.banner, 8).trim();
+    save(); return { ok: true, shop: shopView(s, u) };
   },
   item_add(u, b) {
     const s = Object.values(db.shops).find(x => x.owner === u); if (!s) throw new Error('Open a shop first');

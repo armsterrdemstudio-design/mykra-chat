@@ -44,3 +44,14 @@ button.on { outline: 2px solid #6366f1; }
 button.minor { background: none; color: var(--mute); border: 1px solid var(--line); }
 button.minor.danger { color: #ef4444; border-color: #ef4444; }
 #repNote { width: 100%; min-height: 60px; margin-top: 6px; }
+.colorswatch { width: 28px; height: 28px; min-width: 28px; padding: 0; border-radius: 50%; border: 2px solid transparent; margin: 0 4px 0 0; }
+.colorswatch.selected { border-color: var(--ink); }
+.storefront-row { align-items: center; }
+.storefront-dot { width: 10px; height: 10px; min-width: 10px; border-radius: 50%; background: var(--accent); margin-right: 10px; }
+.storefront-banner { border-radius: 14px; padding: 18px; margin-bottom: 10px; }
+.storefront-classic .storefront-banner { background: var(--card); border-left: 6px solid var(--accent); }
+.storefront-classic .storefront-banner h2 { margin: 0 0 4px; }
+.storefront-bold .storefront-banner { background: var(--accent); color: #fff; text-align: center; }
+.storefront-bold .storefront-banner h2 { margin: 6px 0 4px; }
+.storefront-bold .storefront-emoji { font-size: 40px; }
+.storefront-minimal h2 { border-bottom: 2px solid var(--accent); display: inline-block; padding-bottom: 4px; margin: 0 0 4px; }
