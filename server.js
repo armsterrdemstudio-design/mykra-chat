@@ -266,7 +266,9 @@ const SHOP_CATEGORIES = ['food', 'grocery', 'retail', 'other'];
 // unchanged - only how the storefront is presented/managed differs.
 const STOREFRONT_TEMPLATES = ['classic', 'bold', 'minimal'];
 const STOREFRONT_COLORS = STATUS_COLORS; // reuse the same safe, fixed color palette used for status updates
-const STOREFRONT_TIERS = ['template', 'custom']; // 'api' (tier 3) is a later phase
+const STOREFRONT_TIERS = ['template', 'custom', 'api'];
+const API_KEY_PREFIX = 'rsa_live_';
+const API_LOG_MAX = 50; // keep only the most recent entries per shop - this is a glance-able activity feed, not a compliance audit log
 const CUSTOM_HTML_MAX = 60000; // generous for a single storefront page, small enough to keep in the JSON db file
 // A starter a merchant sees the first time they switch to tier 2, so "custom" never starts as a blank page.
 // It's plain HTML/JS using the window.RSAStorefront bridge SDK (installed by the client before the iframe loads) -
@@ -327,6 +329,10 @@ function shopView(s, viewer) {
     // customHtml is public front-end code, not secret - shoppers need it to render the storefront in their browser,
     // just like any website's HTML is visible to its visitors. Only sent when actually on tier 2, to keep payloads small.
     customHtml: (s.tier === 'custom') ? (s.customHtml || CUSTOM_STOREFRONT_STARTER) : undefined,
+    // Tier 3: only the owner ever sees whether a key exists and its non-secret prefix (enough to tell keys
+    // apart) - never the key itself, which only ever exists in the response to partner_key_generate, once.
+    apiKeyPrefix: (viewer === s.owner && s.apiKeyHash) ? s.apiKeyPrefix : undefined,
+    apiLog: (viewer === s.owner) ? (s.apiLog || []) : undefined,
   };
 }
 function ordersFor(u) {
@@ -335,6 +341,24 @@ function ordersFor(u) {
   return { asBuyer, asSeller };
 }
 function pushOrder(o) { push(o.buyer, { t: 'order', order: o }); push(o.shopOwner, { t: 'order', order: o }); }
+// A small, glance-able activity feed for the shop owner (not a full compliance audit trail) - every partner
+// API call that changes something gets one line here, so a merchant can see what their own external system
+// has been doing without needing server log access.
+function apiLog(s, line) {
+  s.apiLog = s.apiLog || [];
+  s.apiLog.unshift({ ts: Date.now(), line });
+  if (s.apiLog.length > API_LOG_MAX) s.apiLog.length = API_LOG_MAX;
+}
+// Finds the shop whose API key hash matches the given raw key, or null. Checks the prefix first (cheap, not
+// secret) to avoid running the slow scrypt hash against every shop in the database for every request.
+function shopForApiKey(raw) {
+  if (!raw || !raw.startsWith(API_KEY_PREFIX)) return null;
+  const prefix = raw.slice(0, API_KEY_PREFIX.length + 6);
+  for (const s of Object.values(db.shops)) {
+    if (s.apiKeyHash && s.apiKeyPrefix === prefix && verifyPassword(raw, s.apiKeyHash)) return s;
+  }
+  return null;
+}
 function applyOrderStatus(u, o, next) {
   if (!(ORDER_FORWARD[o.status] || []).includes(next)) throw new Error('That status change is not allowed');
   if (next === 'rejected' || next === 'cancelled') { bank.transfer(escrowAcct('order', o.id), A(o.buyer), o.total, 'order ' + next); pushBalance(o.buyer); }
@@ -739,6 +763,23 @@ const ACTIONS = {
     s.customHtml = html;
     save(); return { ok: true, shop: shopView(s, u) };
   },
+  // --- tier 3: API-key-authenticated partner API (see the /api/partner/v1/ routes below) ---
+  partner_key_generate(u) {
+    const s = Object.values(db.shops).find(x => x.owner === u); if (!s) throw new Error('Open a shop first');
+    // The raw key is returned ONCE, here, and never again - only its scrypt hash is kept (the same scheme
+    // passwords use), so even this server's own data file never holds a usable copy of a live key.
+    const raw = API_KEY_PREFIX + crypto.randomBytes(24).toString('base64url');
+    s.apiKeyHash = hashPassword(raw); s.apiKeyPrefix = raw.slice(0, API_KEY_PREFIX.length + 6); s.apiKeyCreated = Date.now();
+    apiLog(s, 'Generated a new API key (the previous one, if any, stopped working immediately)');
+    save(); return { ok: true, shop: shopView(s, u), apiKey: raw };
+  },
+  partner_key_revoke(u) {
+    const s = Object.values(db.shops).find(x => x.owner === u); if (!s) throw new Error('Open a shop first');
+    if (!s.apiKeyHash) throw new Error('No API key is currently active');
+    delete s.apiKeyHash; delete s.apiKeyPrefix; delete s.apiKeyCreated;
+    apiLog(s, 'Revoked the API key');
+    save(); return { ok: true, shop: shopView(s, u) };
+  },
   item_add(u, b) {
     const s = Object.values(db.shops).find(x => x.owner === u); if (!s) throw new Error('Open a shop first');
     const name = clean(b.name, 80).trim(); if (!name) throw new Error('Enter an item name');
@@ -1055,6 +1096,67 @@ const server = http.createServer(async (req, res) => {
       const result = fn(u, body, sendSid, sidFor(req), meta);
       if (setSid) res.setHeader('Set-Cookie', `sid=${setSid}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}`);
       return json(res, 200, { ok: true, ...result });
+    } catch (e) { return json(res, 400, { error: e.message || 'Something went wrong' }); }
+  }
+
+  // Tier 3 (Phase 6c): a partner API for an external system to manage a shop's products and orders directly,
+  // modeled loosely on a real marketplace seller API (e.g. Takealot's) - no human ever has to click through
+  // this app's own UI. Authenticated by a per-shop API key (Authorization: Bearer <key>, generated/revoked
+  // from "My shop"), never by the session cookie the rest of this app uses - a leaked API key only ever
+  // grants access to ONE shop's own products/orders, nothing else on the account.
+  if (pth.startsWith('/api/partner/v1/')) {
+    const auth = String(req.headers['authorization'] || '');
+    const raw = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    const s = shopForApiKey(raw);
+    if (!s) return json(res, 401, { error: 'Missing or invalid API key' });
+    if (!hit('partner:' + s.id, 60, 60_000)) return json(res, 429, { error: 'Too many requests - max 60 per minute per shop' });
+    const sub = pth.slice('/api/partner/v1/'.length);
+    let body = {};
+    if (req.method === 'POST' || req.method === 'PATCH') {
+      try { body = JSON.parse((await readBody(req, 200_000)).toString('utf8') || '{}'); } catch { return json(res, 400, { error: 'Bad JSON' }); }
+    }
+    try {
+      if (sub === 'products' && req.method === 'GET') {
+        return json(res, 200, { ok: true, products: s.items });
+      }
+      if (sub === 'products' && req.method === 'POST') {
+        const name = clean(body.name, 80).trim(); if (!name) throw new Error('name is required');
+        const priceCents = Math.round(Number(body.priceCents)); if (!Number.isFinite(priceCents) || priceCents <= 0) throw new Error('priceCents must be a positive integer');
+        const item = { id: id(), name, priceCents, desc: clean(body.desc, 200).trim() };
+        s.items.push(item); apiLog(s, 'API created product "' + name + '"'); save();
+        return json(res, 200, { ok: true, product: item });
+      }
+      const productMatch = sub.match(/^products\/([^/]+)$/);
+      if (productMatch && req.method === 'PATCH') {
+        const item = s.items.find(i => i.id === productMatch[1]); if (!item) return json(res, 404, { error: 'No such product' });
+        if (body.name !== undefined) { const name = clean(body.name, 80).trim(); if (!name) throw new Error('name cannot be empty'); item.name = name; }
+        if (body.priceCents !== undefined) { const p = Math.round(Number(body.priceCents)); if (!Number.isFinite(p) || p <= 0) throw new Error('priceCents must be a positive integer'); item.priceCents = p; }
+        if (body.desc !== undefined) item.desc = clean(body.desc, 200).trim();
+        apiLog(s, 'API updated product "' + item.name + '"'); save();
+        return json(res, 200, { ok: true, product: item });
+      }
+      if (productMatch && req.method === 'DELETE') {
+        const before = s.items.length; s.items = s.items.filter(i => i.id !== productMatch[1]);
+        if (s.items.length === before) return json(res, 404, { error: 'No such product' });
+        apiLog(s, 'API deleted product ' + productMatch[1]); save();
+        return json(res, 200, { ok: true });
+      }
+      if (sub === 'orders' && req.method === 'GET') {
+        const status = String(u0.searchParams.get('status') || '');
+        let orders = Object.values(db.orders).filter(o => o.shopOwner === s.owner);
+        if (status) orders = orders.filter(o => o.status === status);
+        orders.sort((a, b) => b.ts - a.ts);
+        return json(res, 200, { ok: true, orders });
+      }
+      const orderMatch = sub.match(/^orders\/([^/]+)\/status$/);
+      if (orderMatch && req.method === 'POST') {
+        const o = db.orders[orderMatch[1]]; if (!o || o.shopOwner !== s.owner) return json(res, 404, { error: 'No such order' });
+        const next = String(body.status || '');
+        applyOrderStatus(s.owner, o, next);
+        apiLog(s, 'API advanced order #' + o.id.slice(0, 6) + ' to ' + next); save();
+        return json(res, 200, { ok: true, order: o });
+      }
+      return json(res, 404, { error: 'Unknown partner API endpoint' });
     } catch (e) { return json(res, 400, { error: e.message || 'Something went wrong' }); }
   }
 

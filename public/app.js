@@ -352,12 +352,13 @@ function renderShops(view) {
     } else {
       const s = S.myShop;
       const tierToggle = `<div class="profilebox"><h3>Storefront tier</h3>
-        <p class="mute">Tier 1 is a built-in template you customize with colors/text. Tier 2 lets you write your own HTML/JS storefront - it runs sandboxed in your shoppers' browsers and can never see this app's logins, only your shop's own catalog via a small bridge.</p>
+        <p class="mute">Tier 1 is a built-in template you customize with colors/text. Tier 2 lets you write your own HTML/JS storefront - it runs sandboxed in your shoppers' browsers and can never see this app's logins, only your shop's own catalog via a small bridge. Tier 3 keeps this app's own storefront page but lets an external system (your own POS, inventory tool, etc.) manage your products and orders directly through an API key - no custom code needed here.</p>
         <div class="toolbar">
-          <button data-a="shopSetTierUI" data-tier="template" class="${s.tier !== 'custom' ? 'on' : ''}">Tier 1: Template</button>
+          <button data-a="shopSetTierUI" data-tier="template" class="${s.tier !== 'custom' && s.tier !== 'api' ? 'on' : ''}">Tier 1: Template</button>
           <button data-a="shopSetTierUI" data-tier="custom" class="${s.tier === 'custom' ? 'on' : ''}">Tier 2: Custom code</button>
+          <button data-a="shopSetTierUI" data-tier="api" class="${s.tier === 'api' ? 'on' : ''}">Tier 3: Partner API</button>
         </div></div>`;
-      const itemsBox = `<div class="profilebox"><p class="mute">${esc(s.category)}${s.suspended ? ' — suspended' : ''}</p>
+      const itemsBox = `<div class="profilebox"><p class="mute">${esc(s.category)}${s.suspended ? ' — suspended' : ''}${s.tier === 'api' ? ' · products are normally managed via the partner API below, but you can still add/remove them here too' : ''}</p>
         <div class="toolbar"><input id="itname" placeholder="Item name"><input id="itprice" placeholder="Price (R)" type="number" step="0.01"><button data-a="itemAddUI">Add item</button></div>
         <div class="list">${s.items.length ? s.items.map(i => `<div class="row"><b>${esc(i.name)}</b><span>${money(i.priceCents)}</span><button data-a="itemRemoveUI" data-id="${esc(i.id)}">Remove</button></div>`).join('') : '<p class="mute">No items yet.</p>'}</div></div>`;
       if (s.tier === 'custom') {
@@ -365,6 +366,14 @@ function renderShops(view) {
           <p class="mute">Use <code>RSAStorefront.getCatalog()</code> and <code>RSAStorefront.placeOrder(items)</code> from your script to read your items and place a real order on a shopper's behalf - see the starter code for an example.</p>
           <textarea id="shcustomhtml" rows="12" style="width:100%;font-family:monospace;font-size:12px">${esc(s.customHtml || '')}</textarea>
           <button data-a="shopSaveCustomHtmlUI">Save storefront code</button></div>`;
+      } else if (s.tier === 'api') {
+        const logRows = (s.apiLog || []).map(l => `<div class="row"><small class="mute">${new Date(l.ts).toLocaleString()}</small><span>${esc(l.line)}</span></div>`).join('') || '<p class="mute">No API activity yet.</p>';
+        view.innerHTML = subs + tierToggle + storefrontBannerHTML(s, true) + itemsBox + `<div class="profilebox"><h3>Partner API key</h3>
+          <p class="mute">Give this key to your own system's integration (header <code>Authorization: Bearer &lt;key&gt;</code>) to manage this shop's products and orders at <code>/api/partner/v1/</code>. The raw key is shown only once, right after you generate it - store it safely.</p>
+          ${s.apiKeyPrefix ? `<p>Active key: <code>${esc(s.apiKeyPrefix)}…</code></p>` : '<p class="mute">No API key yet.</p>'}
+          <div class="toolbar"><button data-a="partnerKeyGenerateUI">${s.apiKeyPrefix ? 'Regenerate key' : 'Generate API key'}</button>${s.apiKeyPrefix ? '<button class="minor danger" data-a="partnerKeyRevokeUI">Revoke key</button>' : ''}</div>
+          </div>
+          <div class="profilebox"><h3>Recent API activity</h3><div class="list">${logRows}</div></div>`;
       } else {
         view.innerHTML = subs + tierToggle + storefrontBannerHTML(s, true) + itemsBox + `<div class="profilebox"><h3>Customize storefront</h3>
         <select id="shtemplate2">${meta.templates.map(t => `<option value="${esc(t)}" ${s.template === t ? 'selected' : ''}>${esc(t[0].toUpperCase() + t.slice(1))} template</option>`).join('')}</select>
@@ -936,6 +945,17 @@ const A = {
     const html = $('#shcustomhtml').value;
     const j = await act({ t: 'shop_set_custom_html', html }); if (!j.ok) { alert(j.error); return; }
     S.myShop = j.shop; toast('Storefront code saved');
+  },
+  partnerKeyGenerateUI: async () => {
+    if (S.myShop.apiKeyPrefix && !confirm('Generating a new key immediately disables the old one. Continue?')) return;
+    const j = await act({ t: 'partner_key_generate' }); if (!j.ok) { alert(j.error); return; }
+    S.myShop = j.shop; renderTab();
+    modal('Your new API key', `<p>Copy this now - it will not be shown again.</p><input readonly value="${esc(j.apiKey)}" onclick="this.select()">`, 'Done', async () => true);
+  },
+  partnerKeyRevokeUI: async () => {
+    if (!confirm('Revoke this API key? Any integration using it will stop working immediately.')) return;
+    const j = await act({ t: 'partner_key_revoke' }); if (!j.ok) { alert(j.error); return; }
+    S.myShop = j.shop; renderTab(); toast('API key revoked');
   },
   itemAddUI: async () => {
     const name = $('#itname').value.trim(); const priceCents = Math.round(Number($('#itprice').value) * 100);
