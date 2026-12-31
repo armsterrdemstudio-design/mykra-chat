@@ -7,6 +7,7 @@ const S = {
   verifyTier: 0, myShop: null, ordersAsBuyer: [], ordersAsSeller: [],
   shopSub: 'browse', shopList: [], shopDetail: null, cart: {}, shopQuery: '', shopCategory: '',
   storefrontMeta: null,
+  customStorefrontShop: null, customStorefrontFrameEl: null,
   driverOnline: false, ridesAsRider: [], ridesAsDriver: [], ridesAvailable: [], rideSub: 'request',
   stickerCatalog: null,
   statusMine: [], statusFeed: [], statusViewing: null,
@@ -350,16 +351,29 @@ function renderShops(view) {
         <button data-a="shopOpenUI">Open shop</button></div>`;
     } else {
       const s = S.myShop;
-      view.innerHTML = subs + storefrontBannerHTML(s, true) + `<div class="profilebox"><p class="mute">${esc(s.category)}${s.suspended ? ' — suspended' : ''}</p>
+      const tierToggle = `<div class="profilebox"><h3>Storefront tier</h3>
+        <p class="mute">Tier 1 is a built-in template you customize with colors/text. Tier 2 lets you write your own HTML/JS storefront - it runs sandboxed in your shoppers' browsers and can never see this app's logins, only your shop's own catalog via a small bridge.</p>
+        <div class="toolbar">
+          <button data-a="shopSetTierUI" data-tier="template" class="${s.tier !== 'custom' ? 'on' : ''}">Tier 1: Template</button>
+          <button data-a="shopSetTierUI" data-tier="custom" class="${s.tier === 'custom' ? 'on' : ''}">Tier 2: Custom code</button>
+        </div></div>`;
+      const itemsBox = `<div class="profilebox"><p class="mute">${esc(s.category)}${s.suspended ? ' — suspended' : ''}</p>
         <div class="toolbar"><input id="itname" placeholder="Item name"><input id="itprice" placeholder="Price (R)" type="number" step="0.01"><button data-a="itemAddUI">Add item</button></div>
-        <div class="list">${s.items.length ? s.items.map(i => `<div class="row"><b>${esc(i.name)}</b><span>${money(i.priceCents)}</span><button data-a="itemRemoveUI" data-id="${esc(i.id)}">Remove</button></div>`).join('') : '<p class="mute">No items yet.</p>'}</div></div>
-        <div class="profilebox"><h3>Customize storefront</h3>
+        <div class="list">${s.items.length ? s.items.map(i => `<div class="row"><b>${esc(i.name)}</b><span>${money(i.priceCents)}</span><button data-a="itemRemoveUI" data-id="${esc(i.id)}">Remove</button></div>`).join('') : '<p class="mute">No items yet.</p>'}</div></div>`;
+      if (s.tier === 'custom') {
+        view.innerHTML = subs + tierToggle + itemsBox + `<div class="profilebox"><h3>Edit your storefront HTML/JS</h3>
+          <p class="mute">Use <code>RSAStorefront.getCatalog()</code> and <code>RSAStorefront.placeOrder(items)</code> from your script to read your items and place a real order on a shopper's behalf - see the starter code for an example.</p>
+          <textarea id="shcustomhtml" rows="12" style="width:100%;font-family:monospace;font-size:12px">${esc(s.customHtml || '')}</textarea>
+          <button data-a="shopSaveCustomHtmlUI">Save storefront code</button></div>`;
+      } else {
+        view.innerHTML = subs + tierToggle + storefrontBannerHTML(s, true) + itemsBox + `<div class="profilebox"><h3>Customize storefront</h3>
         <select id="shtemplate2">${meta.templates.map(t => `<option value="${esc(t)}" ${s.template === t ? 'selected' : ''}>${esc(t[0].toUpperCase() + t.slice(1))} template</option>`).join('')}</select>
         <div class="toolbar">${meta.colors.map(c => `<button type="button" class="colorswatch ${s.accent === c ? 'selected' : ''}" data-a="shopPickColor" data-target="shaccent2" data-color="${esc(c)}" style="background:${esc(c)}"></button>`).join('')}</div>
         <input id="shaccent2" type="hidden" value="${esc(s.accent)}">
         <input id="shtagline2" placeholder="Tagline" maxlength="100" value="${esc(s.tagline)}">
         <input id="shbanner2" placeholder="Banner emoji" maxlength="8" value="${esc(s.banner)}">
         <button data-a="shopSaveTemplateUI">Save look</button></div>`;
+      }
     }
   } else if (S.shopSub === 'orders') {
     const sellerRows = S.ordersAsSeller.map(o => orderRowHTML(o, true)).join('') || '<p class="mute">No orders on your shop yet.</p>';
@@ -396,12 +410,72 @@ function storefrontBannerHTML(s, ownerView) {
 }
 
 function renderShopDetail(view) {
-  const s = S.shopDetail; const cart = S.cart;
+  const s = S.shopDetail;
+  if (s.tier === 'custom') {
+    // Any unrelated SSE-driven re-render (another push event arriving while this shopper is browsing, including
+    // the order push fired by their OWN order going through) calls renderTab() -> renderShopDetail() again.
+    // Rebuilding the <iframe> from scratch every time would reload the merchant's storefront and wipe out
+    // whatever it was showing (e.g. its own order-confirmation message) the instant an order succeeds - so only
+    // (re)create it when the shop being shown has actually changed, not on every incidental re-render.
+    if (S.customStorefrontShop === s.id && $('#customStorefrontFrame')) return;
+    renderCustomStorefront(view, s); return;
+  }
+  const cart = S.cart;
   const cartTotal = Object.entries(cart).reduce((sum, [id, qty]) => { const it = s.items.find(i => i.id === id); return sum + (it ? it.priceCents * qty : 0); }, 0);
   view.innerHTML = storefrontBannerHTML(s, false) +
     `<div class="list">${s.items.map(i => `<div class="row"><div><b>${esc(i.name)}</b>${i.desc ? `<br><small class="mute">${esc(i.desc)}</small>` : ''}</div><div>${money(i.priceCents)} <button data-a="cartAdd" data-id="${esc(i.id)}">+</button> ${cart[i.id] ? `<span>${cart[i.id]}</span> <button data-a="cartSub" data-id="${esc(i.id)}">-</button>` : ''}</div></div>`).join('') || '<p class="mute">This shop has no items yet.</p>'}</div>
     <div class="moneybar"><span>Cart: ${money(cartTotal)}</span> <button data-a="checkoutUI" ${cartTotal ? '' : 'disabled'}>Checkout</button></div>`;
 }
+
+// ---------------- tier 2: sandboxed custom HTML/JS storefronts (Phase 6b) ----------------
+// A merchant's customHtml is untrusted code that this app did not write and cannot fully sanitize, so it
+// is never trusted directly: it only ever runs inside an iframe with sandbox="allow-scripts allow-forms"
+// and deliberately NO allow-same-origin. That gives the iframe content a unique opaque ("null") origin on
+// every load - it can execute script, but it has no cookies, no access to this page's DOM/localStorage, and
+// cannot make an authenticated same-origin fetch to our own API even if it tries. The only way it can do
+// anything useful (show the shop's catalog, place a real order) is through the small postMessage bridge
+// below, which the PARENT (this trusted code, with the real logged-in session) mediates end to end - the
+// iframe never gets a session token of any kind, ever.
+// It's loaded via `src` pointing at the server's own dedicated /storefront-frame/<id> route, NOT `srcdoc` -
+// a `srcdoc` document inherits this page's strict Content-Security-Policy (script-src 'self'), which would
+// block every merchant's inline <script>; a separate response can carry its own, deliberately relaxed CSP
+// instead, which is safe only because the sandbox (not the CSP) is what actually isolates this content.
+function renderCustomStorefront(view, s) {
+  view.innerHTML = `<div class="roomhead"><button data-a="shopDetailBack">&larr;</button><b>${esc(s.name)}</b><span class="spacer"></span><small class="mute">Custom storefront</small></div>
+    <iframe id="customStorefrontFrame" class="customstorefront" sandbox="allow-scripts allow-forms" src="/storefront-frame/${encodeURIComponent(s.id)}"></iframe>`;
+  S.customStorefrontShop = s.id; S.customStorefrontFrameEl = $('#customStorefrontFrame');
+}
+function askPinForCustomOrder() {
+  return new Promise(resolve => {
+    const wrap = document.createElement('div'); wrap.className = 'modal';
+    wrap.innerHTML = `<div class="modalbox"><h3>Checkout</h3><div class="mb"><input id="customchkpin" placeholder="PIN (if required)" type="password"></div><div class="mbtns"><button data-x="cancel">Cancel</button><button data-x="ok">Place order</button></div></div>`;
+    document.body.appendChild(wrap);
+    wrap.querySelector('[data-x="cancel"]').onclick = () => { wrap.remove(); resolve(null); };
+    wrap.querySelector('[data-x="ok"]').onclick = () => { const pin = wrap.querySelector('#customchkpin').value; wrap.remove(); resolve(pin); };
+  });
+}
+window.addEventListener('message', async e => {
+  const d = e.data; if (!d || d.source !== 'rsa-storefront') return;
+  const frame = S.customStorefrontFrameEl; if (!frame || e.source !== frame.contentWindow) return; // only trust messages from the one storefront iframe we actually rendered
+  const shopId = S.customStorefrontShop;
+  const reply = (ok, result, error) => frame.contentWindow.postMessage({ source: 'rsa-storefront-reply', reqId: d.reqId, ok, result, error }, '*');
+  try {
+    if (d.type === 'getCatalog') {
+      const j = await act({ t: 'shop_view', id: shopId }); if (!j.ok) throw new Error(j.error);
+      reply(true, j.shop.items.map(i => ({ id: i.id, name: i.name, desc: i.desc || '', priceCents: i.priceCents })));
+    } else if (d.type === 'placeOrder') {
+      const items = Array.isArray(d.payload && d.payload.items) ? d.payload.items : [];
+      if (!items.length) throw new Error('No items specified');
+      const pin = await askPinForCustomOrder();
+      if (pin === null) throw new Error('Cancelled');
+      const j = await act({ t: 'order_place', shop: shopId, items, pin }); if (!j.ok) throw new Error(j.error);
+      upsertById(S.ordersAsBuyer, j.order); toast('Order placed');
+      reply(true, { orderId: j.order.id });
+    } else {
+      throw new Error('Unknown request type');
+    }
+  } catch (err) { reply(false, null, err.message); }
+});
 
 const RIDE_NEXT = { matched: ['arrived', 'cancelled'], arrived: ['in_progress', 'cancelled'], in_progress: ['completed'] };
 const RIDE_CANCELLABLE = ['requested', 'matched'];
@@ -853,6 +927,15 @@ const A = {
     const template = $('#shtemplate2').value, accent = $('#shaccent2').value, tagline = $('#shtagline2').value.trim(), banner = $('#shbanner2').value.trim();
     const j = await act({ t: 'shop_set_template', template, accent, tagline, banner }); if (!j.ok) { alert(j.error); return; }
     S.myShop = j.shop; renderTab(); toast('Storefront updated');
+  },
+  shopSetTierUI: async el => {
+    const j = await act({ t: 'shop_set_tier', tier: el.dataset.tier }); if (!j.ok) { alert(j.error); return; }
+    S.myShop = j.shop; renderTab();
+  },
+  shopSaveCustomHtmlUI: async () => {
+    const html = $('#shcustomhtml').value;
+    const j = await act({ t: 'shop_set_custom_html', html }); if (!j.ok) { alert(j.error); return; }
+    S.myShop = j.shop; toast('Storefront code saved');
   },
   itemAddUI: async () => {
     const name = $('#itname').value.trim(); const priceCents = Math.round(Number($('#itprice').value) * 100);

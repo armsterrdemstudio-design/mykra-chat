@@ -266,10 +266,67 @@ const SHOP_CATEGORIES = ['food', 'grocery', 'retail', 'other'];
 // unchanged - only how the storefront is presented/managed differs.
 const STOREFRONT_TEMPLATES = ['classic', 'bold', 'minimal'];
 const STOREFRONT_COLORS = STATUS_COLORS; // reuse the same safe, fixed color palette used for status updates
+const STOREFRONT_TIERS = ['template', 'custom']; // 'api' (tier 3) is a later phase
+const CUSTOM_HTML_MAX = 60000; // generous for a single storefront page, small enough to keep in the JSON db file
+// A starter a merchant sees the first time they switch to tier 2, so "custom" never starts as a blank page.
+// It's plain HTML/JS using the window.RSAStorefront bridge SDK (installed by the client before the iframe loads) -
+// see renderCustomStorefront()/the bridge listener in app.js for what that SDK exposes and why the iframe has no
+// cookies/session of its own to begin with (sandbox="allow-scripts", deliberately without allow-same-origin).
+const CUSTOM_STOREFRONT_STARTER = `<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  body{font-family:system-ui,sans-serif;margin:0;padding:16px;background:#fff;color:#222}
+  h1{margin:0 0 4px} .item{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #eee;padding:10px 0}
+  button{background:#6366f1;color:#fff;border:0;border-radius:8px;padding:8px 14px;font-size:14px}
+</style></head>
+<body>
+  <h1>Welcome to my shop</h1>
+  <p>Edit this HTML in "Customize storefront" to make it your own - this is real, live HTML/JS.</p>
+  <div id="items">Loading catalog...</div>
+  <script>
+    RSAStorefront.getCatalog().then(function (items) {
+      document.getElementById('items').innerHTML = items.map(function (it) {
+        return '<div class="item"><span>' + it.name + ' - R' + (it.priceCents / 100).toFixed(2) + '</span>' +
+               '<button onclick="order(\\'' + it.id + '\\')">Add to order</button></div>';
+      }).join('') || '<p>No items yet - add some from "My shop".</p>';
+    });
+    function order(itemId) {
+      RSAStorefront.placeOrder([{ id: itemId, qty: 1 }])
+        .then(function () { alert('Order placed!'); })
+        .catch(function (e) { alert('Could not place order: ' + e.message); });
+    }
+  </script>
+</body></html>`;
+// Injected into a tier-2 storefront's own served response (see the /storefront-frame/ route below) before the
+// merchant's own HTML, so window.RSAStorefront already exists by the time any of the merchant's own <script>
+// tags run. It never gives the merchant's code a session of its own - every call is relayed, and re-authorized,
+// by the logged-in shopper's own browser tab (see the window.addEventListener('message', ...) bridge in app.js).
+const STOREFRONT_BRIDGE_SCRIPT = `<script>
+  window.RSAStorefront = (function () {
+    let seq = 0; const pending = {};
+    window.addEventListener('message', function (e) {
+      const d = e.data; if (!d || d.source !== 'rsa-storefront-reply') return;
+      const p = pending[d.reqId]; if (!p) return; delete pending[d.reqId];
+      if (d.ok) p.resolve(d.result); else p.reject(new Error(d.error || 'Request failed'));
+    });
+    function call(type, payload) {
+      return new Promise(function (resolve, reject) {
+        const reqId = 'r' + (++seq); pending[reqId] = { resolve: resolve, reject: reject };
+        parent.postMessage({ source: 'rsa-storefront', type: type, reqId: reqId, payload: payload || null }, '*');
+      });
+    }
+    return {
+      getCatalog: function () { return call('getCatalog'); },
+      placeOrder: function (items) { return call('placeOrder', { items: items }); },
+    };
+  })();
+<\/script>`;
 function shopView(s, viewer) {
   return {
     id: s.id, owner: s.owner, name: s.name, category: s.category, items: s.items, suspended: s.suspended, isOwner: viewer === s.owner,
     tier: s.tier || 'template', template: s.template || 'classic', tagline: s.tagline || '', accent: s.accent || STOREFRONT_COLORS[0], banner: s.banner || '',
+    // customHtml is public front-end code, not secret - shoppers need it to render the storefront in their browser,
+    // just like any website's HTML is visible to its visitors. Only sent when actually on tier 2, to keep payloads small.
+    customHtml: (s.tier === 'custom') ? (s.customHtml || CUSTOM_STOREFRONT_STARTER) : undefined,
   };
 }
 function ordersFor(u) {
@@ -648,7 +705,7 @@ const ACTIONS = {
     const category = SHOP_CATEGORIES.includes(b.category) ? b.category : 'other';
     const template = STOREFRONT_TEMPLATES.includes(b.template) ? b.template : 'classic';
     const accent = STOREFRONT_COLORS.includes(b.accent) ? b.accent : STOREFRONT_COLORS[0];
-    const s = { id: id(), owner: u, name, category, items: [], suspended: false, created: Date.now(), tier: 'template', template, accent, tagline: clean(b.tagline, 100).trim(), banner: clean(b.banner, 8).trim() };
+    const s = { id: id(), owner: u, name, category, items: [], suspended: false, created: Date.now(), tier: 'template', template, accent, tagline: clean(b.tagline, 100).trim(), banner: clean(b.banner, 8).trim(), customHtml: '' };
     db.shops[s.id] = s; save(); return { ok: true, shop: shopView(s, u) };
   },
   shop_mine(u) {
@@ -661,6 +718,25 @@ const ACTIONS = {
     if (b.accent !== undefined) { if (!STOREFRONT_COLORS.includes(b.accent)) throw new Error('Pick one of the available accent colors'); s.accent = b.accent; }
     if (b.tagline !== undefined) s.tagline = clean(b.tagline, 100).trim();
     if (b.banner !== undefined) s.banner = clean(b.banner, 8).trim();
+    save(); return { ok: true, shop: shopView(s, u) };
+  },
+  // --- tier 2: sandboxed custom HTML/JS storefront ---
+  shop_set_tier(u, b) {
+    const s = Object.values(db.shops).find(x => x.owner === u); if (!s) throw new Error('Open a shop first');
+    if (!STOREFRONT_TIERS.includes(b.tier)) throw new Error('No such storefront tier');
+    s.tier = b.tier;
+    if (b.tier === 'custom' && !s.customHtml) s.customHtml = CUSTOM_STOREFRONT_STARTER; // give them a working starting point, never a blank page
+    save(); return { ok: true, shop: shopView(s, u) };
+  },
+  shop_set_custom_html(u, b) {
+    const s = Object.values(db.shops).find(x => x.owner === u); if (!s) throw new Error('Open a shop first');
+    const html = String(b.html || '');
+    if (html.length > CUSTOM_HTML_MAX) throw new Error('That storefront page is too large (max ' + CUSTOM_HTML_MAX.toLocaleString() + ' characters)');
+    // Deliberately NOT sanitized/stripped here: a merchant's custom HTML/JS is untrusted by design, and this
+    // server's one real safeguard is that it is only ever rendered in a sandboxed iframe with no allow-same-origin
+    // (see the client), so it can run but can never read this app's cookies/session or call its API directly.
+    // Trying to sanitize arbitrary HTML/JS server-side is a losing, incomplete battle - isolating where it runs is not.
+    s.customHtml = html;
     save(); return { ok: true, shop: shopView(s, u) };
   },
   item_add(u, b) {
@@ -980,6 +1056,26 @@ const server = http.createServer(async (req, res) => {
       if (setSid) res.setHeader('Set-Cookie', `sid=${setSid}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}`);
       return json(res, 200, { ok: true, ...result });
     } catch (e) { return json(res, 400, { error: e.message || 'Something went wrong' }); }
+  }
+
+  // Tier 2 (Phase 6b): a merchant's custom HTML/JS storefront is served from its OWN response here, with its
+  // OWN (deliberately permissive) Content-Security-Policy, instead of inlined via iframe `srcdoc` into the main
+  // app page. That matters because a `srcdoc` document inherits the embedding page's CSP (the strict
+  // default-src 'self' above, which blocks the inline <script>/<style> any merchant-authored page will have) -
+  // a separate HTTP response is the standard way to give sandboxed, untrusted content its own, different CSP.
+  // This is still safe to make permissive: the <iframe sandbox="allow-scripts"> in the client (deliberately
+  // WITHOUT allow-same-origin) is what actually isolates this content - it runs with a unique opaque origin, so
+  // it has no cookies, no access to this app's session, and cannot read/write anything outside itself regardless
+  // of what its own CSP allows inside it. No authentication is required for this route either: a shop's custom
+  // storefront HTML is public front-end code, exactly like any website's page source is public to its visitors.
+  if (pth.startsWith('/storefront-frame/') && req.method === 'GET') {
+    const shopId = decodeURIComponent(pth.slice('/storefront-frame/'.length));
+    const s = db.shops[shopId];
+    res.setHeader('Content-Security-Policy', "default-src 'none'; img-src * data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; frame-ancestors 'self'");
+    if (!s || s.tier !== 'custom') { res.writeHead(404, { 'Content-Type': 'text/html' }); return res.end('<p>No custom storefront here.</p>'); }
+    let html = s.customHtml || '<p>This shop has not set up its storefront yet.</p>';
+    html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, m => m + STOREFRONT_BRIDGE_SCRIPT) : STOREFRONT_BRIDGE_SCRIPT + html;
+    res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end(html);
   }
 
   if (pth === '/api/stream' && req.method === 'GET') {

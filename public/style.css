@@ -55,3 +55,5 @@ button.minor.danger { color: #ef4444; border-color: #ef4444; }
 .storefront-bold .storefront-banner h2 { margin: 6px 0 4px; }
 .storefront-bold .storefront-emoji { font-size: 40px; }
 .storefront-minimal h2 { border-bottom: 2px solid var(--accent); display: inline-block; padding-bottom: 4px; margin: 0 0 4px; }
+.customstorefront { width: 100%; height: 70vh; border: 1px solid var(--line); border-radius: 14px; background: #fff; }
+#shcustomhtml { border-radius: 10px; border: 1px solid var(--line); padding: 8px; }
