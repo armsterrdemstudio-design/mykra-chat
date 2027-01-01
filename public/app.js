@@ -4,7 +4,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 
 const S = {
   me: null, mode: 'login', tab: 'chats', rooms: {}, cur: null, friends: [], incoming: [], outgoing: [], balance: 0, hasPin: false,
-  verifyTier: 0, myShop: null, ordersAsBuyer: [], ordersAsSeller: [],
+  verifyTier: 0, myShop: null, ordersAsBuyer: [], ordersAsSeller: [], walletHistory: [],
   shopSub: 'browse', shopList: [], shopDetail: null, cart: {}, shopQuery: '', shopCategory: '',
   storefrontMeta: null,
   customStorefrontShop: null, customStorefrontFrameEl: null,
@@ -123,6 +123,7 @@ function renderTab() {
       <button data-a="pinUI">${S.hasPin ? 'Change payment PIN' : 'Set up payment PIN'}</button>
       <button data-a="logout">Log out</button>
       </div>
+      <div class="profilebox"><h3>Transaction history</h3><div class="list" id="walletHistoryList"><p class="mute">Loading...</p></div></div>
       <div class="profilebox"><h3>Devices &amp; sessions</h3><div class="list" id="sessionsList"><p class="mute">Loading...</p></div></div>
       <div class="profilebox"><h3>My reports</h3><p class="mute">Things you've reported, and how they were handled.</p><div class="list" id="reportsMineList"><p class="mute">Loading...</p></div></div>
       ${S.isAdmin ? `<div class="profilebox"><h3>Admin: moderation queue</h3>
@@ -132,6 +133,7 @@ function renderTab() {
         <button data-a="dataExportUI">Download my data</button>
         <button class="minor danger" data-a="dataDeleteUI">Delete my account</button>
       </div>`;
+    act({ t: 'wallet_history' }).then(j => { if (j.ok) { S.walletHistory = j.list; renderWalletHistoryList(); } });
     act({ t: 'sessions_mine' }).then(j => { if (j.ok) { S.sessionsMine = j.list; renderSessionsList(); } });
     act({ t: 'reports_mine' }).then(j => { if (j.ok) { S.reportsMine = j.list; renderReportsMineList(); } });
     if (S.isAdmin) loadAdminQueue();
@@ -152,6 +154,10 @@ function renderTab() {
 
 function money(c) { return 'R' + (c / 100).toFixed(2); }
 
+function renderWalletHistoryList() {
+  const el = $('#walletHistoryList'); if (!el) return;
+  el.innerHTML = S.walletHistory.map(t => `<div class="row"><div><b>${esc(t.ref || (t.direction === 'in' ? 'Received' : 'Sent'))}</b>${t.counterparty ? ` · ${esc(t.counterparty)}` : ''}<br><small class="mute">${timeAgo(t.ts)}</small></div><span class="${t.direction === 'in' ? 'amount-in' : 'amount-out'}">${t.direction === 'in' ? '+' : '-'}${money(t.cents)}</span></div>`).join('') || '<p class="mute">No transactions yet.</p>';
+}
 function renderSessionsList() {
   const el = $('#sessionsList'); if (!el) return;
   el.innerHTML = S.sessionsMine.map(s => `<div class="row"><div>${esc(s.device) || 'Unknown device'}${s.current ? ' <b>(this device)</b>' : ''}<br><small class="mute">Last active ${timeAgo(s.lastActive)}</small></div>${s.current ? '' : `<button data-a="sessionRevokeUI" data-id="${esc(s.publicId)}">Log out</button>`}</div>`).join('') || '<p class="mute">No sessions found.</p>';

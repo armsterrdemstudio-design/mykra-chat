@@ -45,11 +45,11 @@ function hit(key, n, ms) {
 function loadDb() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); }
   catch {
-    return { users: {}, rooms: {}, friends: {}, pending: [], blocks: {}, follows: {}, ledger: {}, shops: {}, orders: {}, rides: {}, statuses: {}, circles: {}, circleInvites: [], reports: {} };
+    return { users: {}, rooms: {}, friends: {}, pending: [], blocks: {}, follows: {}, ledger: {}, walletTx: [], shops: {}, orders: {}, rides: {}, statuses: {}, circles: {}, circleInvites: [], reports: {} };
   }
 }
 const db = loadDb();
-for (const k of ['users', 'rooms', 'friends', 'pending', 'blocks', 'follows', 'ledger', 'shops', 'orders', 'rides', 'statuses', 'circles', 'circleInvites', 'reports']) if (db[k] === undefined) db[k] = (k === 'pending' || k === 'circleInvites') ? [] : {};
+for (const k of ['users', 'rooms', 'friends', 'pending', 'blocks', 'follows', 'ledger', 'walletTx', 'shops', 'orders', 'rides', 'statuses', 'circles', 'circleInvites', 'reports']) if (db[k] === undefined) db[k] = (k === 'pending' || k === 'circleInvites' || k === 'walletTx') ? [] : {};
 let saveTimer = null;
 function save() { clearTimeout(saveTimer); saveTimer = setTimeout(() => { try { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch {} }, 150); }
 // Anything that moves money is written to disk immediately, not on the small debounce above - a transfer a
@@ -111,6 +111,34 @@ function dailySpend(u) {
   let sp = spendToday.get(u); if (!sp || sp.day !== day) { sp = { cents: 0, day }; spendToday.set(u, sp); }
   return sp;
 }
+// ---------- wallet transaction history (Phase 7a) ----------
+// Every money movement already went through the one bank.transfer()/credit() choke point and an append-only
+// audit.log file - but that file isn't something a user's own "transaction history" view could query (it's
+// keyed by raw internal account ids, mixed in with every OTHER account's activity, and meant for an operator
+// tailing a log, not a per-person wallet statement). db.walletTx is the real, structured, queryable version of
+// the same facts: one entry per transfer/credit, persisted in the same data file (so it survives a restart,
+// unlike the daily-spend counter), that a person's own wallet history can actually be built from.
+function walletTxAdd(entry) { db.walletTx.push({ id: id(), ts: Date.now(), ...entry }); }
+// Turns an internal account id into something a person reads as "who/what this was", without exposing another
+// account's raw internal id structure beyond what the person could already infer from their own history.
+function humanizeAcct(acct) {
+  if (!acct) return 'RSA Chat';
+  if (acct.startsWith('u:')) return '@' + acct.slice(2);
+  const orderM = acct.match(/^escrow:order:(.+)$/); if (orderM) return 'Order #' + orderM[1].slice(0, 6);
+  const rideM = acct.match(/^escrow:ride:(.+)$/); if (rideM) return 'Ride #' + rideM[1].slice(0, 6);
+  return acct;
+}
+// Returns this account's own history, most recent first, each entry labelled from ITS point of view (money in
+// vs money out) rather than as a raw from/to pair - what a person actually wants from a statement.
+function walletHistoryFor(acct, limit) {
+  return db.walletTx.filter(t => t.from === acct || t.to === acct).sort((a, b) => b.ts - a.ts).slice(0, limit || 200)
+    .map(t => ({
+      id: t.id, ts: t.ts, ref: t.ref,
+      direction: t.to === acct ? 'in' : 'out',
+      cents: t.cents,
+      counterparty: t.to === acct ? humanizeAcct(t.from) : humanizeAcct(t.to),
+    }));
+}
 const bank = {
   balance(acct) { return ledger[acct] || 0; },
   transfer(from, to, cents, ref) {
@@ -119,8 +147,9 @@ const bank = {
     ledger[from] = (ledger[from] || 0) - cents;
     ledger[to] = (ledger[to] || 0) + cents;
     audit('transfer', { from, to, cents, ref });
+    walletTxAdd({ from, to, cents, ref });
   },
-  credit(acct, cents, ref) { ledger[acct] = (ledger[acct] || 0) + cents; audit('credit', { acct, cents, ref }); },
+  credit(acct, cents, ref) { ledger[acct] = (ledger[acct] || 0) + cents; audit('credit', { acct, cents, ref }); walletTxAdd({ from: null, to: acct, cents, ref }); },
 };
 function pay(u, b, to, cents, ref, from = A(u)) {
   const usr = getUser(u);
@@ -560,7 +589,7 @@ const ACTIONS = {
       ok: true,
       exportedAt: Date.now(),
       profile: { username: usr.username, created: usr.created, bio: usr.bio, photo: usr.photo, hasPin: !!usr.pin, verifyTier: usr.verifyTier || 0, suspended: !!usr.suspended },
-      wallet: { balanceCents: bank.balance(A(u)), note: 'Current balance only - this prototype does not yet persist a per-transaction wallet history (see README).' },
+      wallet: { balanceCents: bank.balance(A(u)), history: walletHistoryFor(A(u), 10000) },
       friends: friendsOf(u), blocked: blocksOf(u),
       friendRequests: { incoming: db.pending.filter(p => p.to === u).map(p => p.from), outgoing: db.pending.filter(p => p.from === u).map(p => p.to) },
       chats: rooms,
@@ -676,6 +705,10 @@ const ACTIONS = {
     pay(u, b, A(to), cents, 'send money');
     const r = dmRoomFor(u, to); const m = post(r.id, u, '', { type: 'transfer', cents });
     pushBalance(u, to); return { ok: true, msg: m };
+  },
+  wallet_history(u, b) {
+    const limit = Math.min(500, Math.max(1, Math.round(Number(b.limit)) || 50));
+    return { ok: true, list: walletHistoryFor(A(u), limit) };
   },
   set_pin(u, b) {
     const pin = String(b.pin || ''); if (!/^\d{4,6}$/.test(pin)) throw new Error('PIN must be 4-6 digits');

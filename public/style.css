@@ -57,3 +57,5 @@ button.minor.danger { color: #ef4444; border-color: #ef4444; }
 .storefront-minimal h2 { border-bottom: 2px solid var(--accent); display: inline-block; padding-bottom: 4px; margin: 0 0 4px; }
 .customstorefront { width: 100%; height: 70vh; border: 1px solid var(--line); border-radius: 14px; background: #fff; }
 #shcustomhtml { border-radius: 10px; border: 1px solid var(--line); padding: 8px; }
+.amount-in { color: #16a34a; font-weight: 600; white-space: nowrap; }
+.amount-out { color: #dc2626; font-weight: 600; white-space: nowrap; }
