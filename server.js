@@ -465,10 +465,25 @@ function applyOrderStatus(u, o, next) {
 }
 
 // ---------- rides ----------
-// No real routing/geocoding is reachable from this sandbox (the outbound network allowlist is package
-// registries only), so fare is honestly estimated from a rider-supplied straight-line distance rather than
-// pretending to call a maps API. Real maps/road-aware routing is a separate, later wishlist item.
+// No live map-tile server, geocoding or road-routing API is reachable from this sandbox (the outbound network
+// allowlist is package registries only) - confirmed directly: Nominatim, tile.openstreetmap.org and OSRM all
+// reject with an explicit 403 from the agent proxy, not silently. So "real maps for rides" (Phase 8a) is built
+// honestly within that constraint: a rider picks from real SAVED addresses (their own home/building/etc, each
+// with a real lat/lng they supplied once) instead of typing a distance estimate themselves, the straight-line
+// distance between two such addresses is a REAL calculation (haversineKm below, not a guess), and a "View on
+// map" link opens the real OpenStreetMap/Google Maps site directly in the rider's OWN browser (same honest
+// pattern Phase 4d's family circle already uses for a shared location) - this server itself never has to
+// reach a maps API to produce that link. Free-text pickup/dropoff with a rider-supplied km estimate (the
+// original Phase 3b behavior) still works as a fallback when no coordinates are available.
 const BASE_FARE_CENTS = 1500, PER_KM_CENTS = 800;
+function haversineKm(lat1, lng1, lat2, lng2) {
+  const R = 6371, toRad = d => d * Math.PI / 180;
+  const dLat = toRad(lat2 - lat1), dLng = toRad(lng2 - lng1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+function validCoord(lat, lng) { return Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180; }
+function mapUrl(lat, lng) { return 'https://www.google.com/maps?q=' + lat + ',' + lng; }
 const RIDE_FORWARD = { matched: ['arrived', 'cancelled'], arrived: ['in_progress', 'cancelled'], in_progress: ['completed'] };
 const RIDE_CANCELLABLE_BY_RIDER = ['requested', 'matched'];
 function estimateFare(km) { return Math.round(BASE_FARE_CENTS + PER_KM_CENTS * km); }
@@ -512,7 +527,7 @@ const ACTIONS = {
     if (pw.length < 8) throw new Error('Password must be at least 8 characters');
     if (!hit('register', 100, 60 * 60e3)) throw new Error('Too many sign-ups right now, try again later');
     const key = name.toLowerCase();
-    db.users[key] = { username: name, pass: hashPassword(pw), created: Date.now(), bio: '', photo: null, pin: null, verifyTier: 0, driverOnline: false, activeRide: null, suspended: false, e2ePub: null, e2eWrapped: null };
+    db.users[key] = { username: name, pass: hashPassword(pw), created: Date.now(), bio: '', photo: null, pin: null, verifyTier: 0, driverOnline: false, activeRide: null, suspended: false, e2ePub: null, e2eWrapped: null, addresses: [] };
     if (WELCOME_BONUS) bank.credit(A(key), WELCOME_BONUS, 'demo welcome bonus');
     saveSync(); audit('register', { user: key });
     sendSid(startSession(key, meta));
@@ -658,6 +673,7 @@ const ACTIONS = {
       ok: true,
       exportedAt: Date.now(),
       profile: { username: usr.username, created: usr.created, bio: usr.bio, photo: usr.photo, hasPin: !!usr.pin, verifyTier: usr.verifyTier || 0, suspended: !!usr.suspended },
+      addresses: usr.addresses || [],
       wallet: { balanceCents: bank.balance(A(u)), history: walletHistoryFor(A(u), 10000), bankTransfers: bankTxMine(u) },
       friends: friendsOf(u), blocked: blocksOf(u),
       friendRequests: { incoming: db.pending.filter(p => p.to === u).map(p => p.from), outgoing: db.pending.filter(p => p.from === u).map(p => p.to) },
@@ -809,6 +825,27 @@ const ACTIONS = {
     getUser(u).pin = hashPin(pin); save(); audit('pin_set', { user: u }); return { ok: true };
   },
   save_profile(u, b) { const usr = getUser(u); usr.bio = clean(b.bio, 160); save(); return { ok: true }; },
+  // Saved addresses (Phase 8a - "real maps for rides"): a real lat/lng a person entered once for somewhere
+  // that matters to them (home, their building, work, ...), reused across rides instead of retyping a
+  // distance estimate every time. Never shown to anyone but the owner - these aren't shared with friends the
+  // way Phase 4d's live circle location is, they're purely this account's own address book.
+  address_add(u, b) {
+    const usr = getUser(u); if (!usr.addresses) usr.addresses = [];
+    const label = clean(b.label, 40).trim() || 'Address'; const text = clean(b.text, 160).trim();
+    const lat = Number(b.lat), lng = Number(b.lng);
+    if (!text) throw new Error('Enter an address or description');
+    if (!validCoord(lat, lng)) throw new Error('Enter a valid latitude/longitude');
+    if (usr.addresses.length >= 20) throw new Error('You can save up to 20 addresses');
+    const addr = { id: id(), label, text, lat, lng };
+    usr.addresses.push(addr); save();
+    return { ok: true, address: addr };
+  },
+  address_remove(u, b) {
+    const usr = getUser(u); if (!usr.addresses) usr.addresses = [];
+    usr.addresses = usr.addresses.filter(a => a.id !== String(b.id || '')); save();
+    return { ok: true };
+  },
+  addresses_mine(u) { const usr = getUser(u); return { ok: true, list: (usr.addresses || []).map(a => ({ ...a, mapUrl: mapUrl(a.lat, a.lng) })) }; },
   profile(u, b) {
     const name = String(b.who || u).toLowerCase(); const usr = getUser(name); if (!usr) throw new Error('No such user');
     return { username: usr.username, bio: usr.bio || '', areFriends: areFriends(u, name) };
@@ -965,11 +1002,21 @@ const ACTIONS = {
     if (Object.values(db.rides).some(r => r.rider === u && ['requested', 'matched', 'arrived', 'in_progress'].includes(r.status))) throw new Error('You already have an active ride');
     const pickup = clean(b.pickup, 120).trim(); const dropoff = clean(b.dropoff, 120).trim();
     if (!pickup || !dropoff) throw new Error('Enter a pickup and a dropoff');
-    const km = Number(b.km); if (!Number.isFinite(km) || km <= 0 || km > 500) throw new Error('Enter a valid distance in km');
+    // Real addresses with coordinates (Phase 8a) give a REAL straight-line distance via haversineKm - strictly
+    // more honest than the original rider-self-reported km, which still works as a fallback when a rider
+    // hasn't saved/entered coordinates for one or both ends.
+    const pickupLat = Number(b.pickupLat), pickupLng = Number(b.pickupLng), dropoffLat = Number(b.dropoffLat), dropoffLng = Number(b.dropoffLng);
+    const hasCoords = validCoord(pickupLat, pickupLng) && validCoord(dropoffLat, dropoffLng);
+    const km = hasCoords ? haversineKm(pickupLat, pickupLng, dropoffLat, dropoffLng) : Number(b.km);
+    if (!Number.isFinite(km) || km <= 0 || km > 500) throw new Error('Enter a valid distance in km');
     const fare = estimateFare(km);
     const rideId = id();
     pay(u, b, escrowAcct('ride', rideId), fare, 'ride #' + rideId.slice(0, 6));
-    const r = { id: rideId, rider: u, driver: null, pickup, dropoff, km, fare, status: 'requested', ts: Date.now(), history: [{ status: 'requested', ts: Date.now() }] };
+    const r = {
+      id: rideId, rider: u, driver: null, pickup, dropoff, km: Math.round(km * 10) / 10, fare, status: 'requested', ts: Date.now(),
+      history: [{ status: 'requested', ts: Date.now() }],
+      ...(hasCoords ? { pickupLat, pickupLng, dropoffLat, dropoffLng, pickupMapUrl: mapUrl(pickupLat, pickupLng), dropoffMapUrl: mapUrl(dropoffLat, dropoffLng) } : {}),
+    };
     db.rides[rideId] = r; save(); pushBalance(u); pushRide(r); broadcastRideRequest(r);
     return { ok: true, ride: r };
   },

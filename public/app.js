@@ -8,7 +8,7 @@ const S = {
   shopSub: 'browse', shopList: [], shopDetail: null, cart: {}, shopQuery: '', shopCategory: '',
   storefrontMeta: null,
   customStorefrontShop: null, customStorefrontFrameEl: null,
-  driverOnline: false, ridesAsRider: [], ridesAsDriver: [], ridesAvailable: [], rideSub: 'request',
+  driverOnline: false, ridesAsRider: [], ridesAsDriver: [], ridesAvailable: [], rideSub: 'request', addresses: [],
   stickerCatalog: null,
   statusMine: [], statusFeed: [], statusViewing: null,
   circleList: [], circleInvitesMine: [], circleSub: 'mine', sharingLocation: false,
@@ -123,6 +123,9 @@ function renderTab() {
       <button data-a="pinUI">${S.hasPin ? 'Change payment PIN' : 'Set up payment PIN'}</button>
       <button data-a="logout">Log out</button>
       </div>
+      <div class="profilebox"><h3>My addresses</h3><p class="mute">Save a real address (home, your building, etc.) once, then pick it for rides instead of retyping a distance every time.</p>
+        <button data-a="addressAddUI">Add an address</button>
+        <div class="list" id="addressesList"><p class="mute">Loading...</p></div></div>
       <div class="profilebox"><h3>Bank account</h3><p class="mute">Move money between your bank and your RSA Chat wallet. This is a sandboxed mock of a real payment provider (no real bank is reachable from here) - see the README for how this connects to a real one later.</p>
         <button data-a="bankDepositUI">Deposit from bank</button> <button data-a="bankWithdrawUI">Withdraw to bank</button>
         <div class="list" id="bankTxList"><p class="mute">Loading...</p></div></div>
@@ -138,6 +141,7 @@ function renderTab() {
         <button class="minor danger" data-a="dataDeleteUI">Delete my account</button>
       </div>`;
     act({ t: 'wallet_history' }).then(j => { if (j.ok) { S.walletHistory = j.list; renderWalletHistoryList(); } });
+    act({ t: 'addresses_mine' }).then(j => { if (j.ok) { S.addresses = j.list; renderAddressesList(); } });
     act({ t: 'bank_tx_mine' }).then(j => { if (j.ok) { S.bankTxMine = j.list; renderBankTxList(); } });
     act({ t: 'sessions_mine' }).then(j => { if (j.ok) { S.sessionsMine = j.list; renderSessionsList(); } });
     act({ t: 'reports_mine' }).then(j => { if (j.ok) { S.reportsMine = j.list; renderReportsMineList(); } });
@@ -162,6 +166,10 @@ function money(c) { return 'R' + (c / 100).toFixed(2); }
 function renderWalletHistoryList() {
   const el = $('#walletHistoryList'); if (!el) return;
   el.innerHTML = S.walletHistory.map(t => `<div class="row"><div><b>${esc(t.ref || (t.direction === 'in' ? 'Received' : 'Sent'))}</b>${t.counterparty ? ` · ${esc(t.counterparty)}` : ''}<br><small class="mute">${timeAgo(t.ts)}</small></div><span class="${t.direction === 'in' ? 'amount-in' : 'amount-out'}">${t.direction === 'in' ? '+' : '-'}${money(t.cents)}</span></div>`).join('') || '<p class="mute">No transactions yet.</p>';
+}
+function renderAddressesList() {
+  const el = $('#addressesList'); if (!el) return;
+  el.innerHTML = S.addresses.map(a => `<div class="row"><div><b>${esc(a.label)}</b><br><small class="mute">${esc(a.text)} &middot; <a href="${esc(a.mapUrl)}" target="_blank" rel="noopener">view on map</a></small></div><button class="minor danger" data-a="addressRemoveUI" data-id="${esc(a.id)}">Remove</button></div>`).join('') || '<p class="mute">No saved addresses yet.</p>';
 }
 const BANK_TX_STATUS_LABEL = { pending: 'Pending', settled: 'Settled', failed: 'Failed' };
 function bankTxRowHTML(t, withUser) {
@@ -516,10 +524,16 @@ function rideRowHTML(r, asDriver) {
   let btns = '';
   if (asDriver) btns = (RIDE_NEXT[r.status] || []).filter(n => n !== 'cancelled').map(n => `<button data-a="rideAdvance" data-id="${esc(r.id)}" data-status="${n}">${n.replace(/_/g, ' ')}</button>`).join('');
   else if (RIDE_CANCELLABLE.includes(r.status)) btns = `<button data-a="rideCancel" data-id="${esc(r.id)}">Cancel</button>`;
-  return `<div class="row"><div><b>${esc(r.pickup)} &rarr; ${esc(r.dropoff)}</b><br><small class="mute">${r.km}km &middot; ${money(r.fare)} &middot; ${esc(r.status)}${r.driver ? ' &middot; driver: @' + esc(r.driver) : ''}</small></div><div>${btns}</div></div>`;
+  const mapLinks = r.pickupMapUrl ? ` &middot; <a href="${esc(r.pickupMapUrl)}" target="_blank" rel="noopener">pickup</a>/<a href="${esc(r.dropoffMapUrl)}" target="_blank" rel="noopener">dropoff</a> on map` : '';
+  return `<div class="row"><div><b>${esc(r.pickup)} &rarr; ${esc(r.dropoff)}</b><br><small class="mute">${r.km}km &middot; ${money(r.fare)} &middot; ${esc(r.status)}${r.driver ? ' &middot; driver: @' + esc(r.driver) : ''}${mapLinks}</small></div><div>${btns}</div></div>`;
 }
 
+let addressesLoadedForRides = false;
 function renderRides(view) {
+  if (!addressesLoadedForRides) {
+    addressesLoadedForRides = true;
+    act({ t: 'addresses_mine' }).then(j => { if (j.ok) { S.addresses = j.list; if (S.tab === 'rides') renderTab(); } });
+  }
   if (!S.verifyTier) {
     view.innerHTML = `<div class="profilebox"><h3>Verify your ID to use rides</h3>
       <p class="mute">Requesting a ride or driving requires a quick one-time ID verification.</p>
@@ -533,13 +547,32 @@ function renderRides(view) {
   const activeRide = S.ridesAsRider.find(r => ['requested', 'matched', 'arrived', 'in_progress'].includes(r.status));
   if (S.rideSub === 'request') {
     const history = S.ridesAsRider.map(r => rideRowHTML(r, false)).join('') || '<p class="mute">No rides yet.</p>';
+    const addrOptions = (selected) => `<option value="">Other (type manually)</option>` + S.addresses.map(a => `<option value="${esc(a.id)}" ${selected === a.id ? 'selected' : ''}>${esc(a.label)} - ${esc(a.text)}</option>`).join('');
     view.innerHTML = subs + (activeRide ? `<h3>Your current ride</h3><div class="list">${rideRowHTML(activeRide, false)}</div>` : `<div class="profilebox">
+      ${S.addresses.length ? `<label class="mute">Pickup</label><select id="rpickupAddr">${addrOptions()}</select>
+      <label class="mute">Dropoff</label><select id="rdropoffAddr">${addrOptions()}</select>` : ''}
       <input id="rpickup" placeholder="Pickup"><input id="rdropoff" placeholder="Dropoff"><input id="rkm" placeholder="Distance (km)" type="number" step="0.1">
       <p class="mute" id="rfare"></p>
       <button data-a="rideRequestUI">Request ride</button></div>`) +
       `<h3>History</h3><div class="list">${history}</div>`;
     if (!activeRide) {
       const km = $('#rkm'); if (km) km.oninput = () => { const v = Number(km.value); $('#rfare').textContent = v > 0 ? 'Estimated fare: ' + money(1500 + 800 * v) : ''; };
+      const updateFromAddrs = () => {
+        const pid = $('#rpickupAddr') && $('#rpickupAddr').value, did = $('#rdropoffAddr') && $('#rdropoffAddr').value;
+        const pa = S.addresses.find(a => a.id === pid), da = S.addresses.find(a => a.id === did);
+        if (pa) { $('#rpickup').value = pa.label; $('#rpickup').disabled = true; } else { $('#rpickup').disabled = false; }
+        if (da) { $('#rdropoff').value = da.label; $('#rdropoff').disabled = true; } else { $('#rdropoff').disabled = false; }
+        if (pa && da) {
+          const R = 6371, toRad = d => d * Math.PI / 180;
+          const dLat = toRad(da.lat - pa.lat), dLng = toRad(da.lng - pa.lng);
+          const x = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(pa.lat)) * Math.cos(toRad(da.lat)) * Math.sin(dLng / 2) ** 2;
+          const d = R * 2 * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x));
+          $('#rkm').value = d.toFixed(1); $('#rkm').disabled = true;
+          $('#rfare').textContent = 'Real distance between your saved addresses: ' + d.toFixed(1) + 'km · Estimated fare: ' + money(1500 + 800 * d);
+        } else { $('#rkm').disabled = false; }
+      };
+      const pSel = $('#rpickupAddr'), dSel = $('#rdropoffAddr');
+      if (pSel) pSel.onchange = updateFromAddrs; if (dSel) dSel.onchange = updateFromAddrs;
     }
   } else {
     const myActive = S.ridesAsDriver.find(r => ['matched', 'arrived', 'in_progress'].includes(r.status));
@@ -851,6 +884,23 @@ const A = {
       return true;
     });
   },
+  addressAddUI: () => {
+    modal('Add an address', `<input id="addrLabel" placeholder="Label (e.g. Home, Work)" maxlength="40">
+      <input id="addrText" placeholder="Address / description" maxlength="160">
+      <input id="addrLat" placeholder="Latitude (e.g. -26.2041)" type="number" step="any">
+      <input id="addrLng" placeholder="Longitude (e.g. 28.0473)" type="number" step="any">
+      <p class="mute">No live map search is reachable from here - look the coordinates up once on any maps site and enter them.</p>`, 'Save', async () => {
+      const label = $('#addrLabel').value.trim(), text = $('#addrText').value.trim();
+      const lat = Number($('#addrLat').value), lng = Number($('#addrLng').value);
+      const j = await act({ t: 'address_add', label, text, lat, lng }); if (!j.ok) { alert(j.error); return false; }
+      S.addresses.push({ ...j.address, mapUrl: 'https://www.google.com/maps?q=' + lat + ',' + lng });
+      renderAddressesList(); return true;
+    });
+  },
+  addressRemoveUI: async el => {
+    const j = await act({ t: 'address_remove', id: el.dataset.id }); if (!j.ok) { alert(j.error); return; }
+    S.addresses = S.addresses.filter(a => a.id !== el.dataset.id); renderAddressesList();
+  },
   bankDepositUI: () => {
     modal('Deposit from bank', `<input id="bdamt" placeholder="Amount (R)" type="number" step="0.01">`, 'Continue', async () => {
       const cents = Math.round(Number($('#bdamt').value) * 100);
@@ -1019,8 +1069,13 @@ const A = {
 
   rideSub: el => { S.rideSub = el.dataset.sub; renderTab(); },
   rideRequestUI: async () => {
+    const pSel = $('#rpickupAddr'), dSel = $('#rdropoffAddr');
+    const pa = pSel && S.addresses.find(a => a.id === pSel.value), da = dSel && S.addresses.find(a => a.id === dSel.value);
     const pickup = $('#rpickup').value.trim(); const dropoff = $('#rdropoff').value.trim(); const km = Number($('#rkm').value);
-    const j = await act({ t: 'ride_request', pickup, dropoff, km }); if (!j.ok) { alert(j.error); return; }
+    const body = { t: 'ride_request', pickup, dropoff, km };
+    if (pa) { body.pickupLat = pa.lat; body.pickupLng = pa.lng; }
+    if (da) { body.dropoffLat = da.lat; body.dropoffLng = da.lng; }
+    const j = await act(body); if (!j.ok) { alert(j.error); return; }
     upsertById(S.ridesAsRider, j.ride); toast('Ride requested'); renderTab();
   },
   rideCancel: async el => {
