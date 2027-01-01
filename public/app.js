@@ -4,7 +4,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 
 const S = {
   me: null, mode: 'login', tab: 'chats', rooms: {}, cur: null, friends: [], incoming: [], outgoing: [], balance: 0, hasPin: false,
-  verifyTier: 0, myShop: null, ordersAsBuyer: [], ordersAsSeller: [], walletHistory: [],
+  verifyTier: 0, myShop: null, ordersAsBuyer: [], ordersAsSeller: [], walletHistory: [], bankTxMine: [], adminBankTx: [],
   shopSub: 'browse', shopList: [], shopDetail: null, cart: {}, shopQuery: '', shopCategory: '',
   storefrontMeta: null,
   customStorefrontShop: null, customStorefrontFrameEl: null,
@@ -123,7 +123,11 @@ function renderTab() {
       <button data-a="pinUI">${S.hasPin ? 'Change payment PIN' : 'Set up payment PIN'}</button>
       <button data-a="logout">Log out</button>
       </div>
+      <div class="profilebox"><h3>Bank account</h3><p class="mute">Move money between your bank and your RSA Chat wallet. This is a sandboxed mock of a real payment provider (no real bank is reachable from here) - see the README for how this connects to a real one later.</p>
+        <button data-a="bankDepositUI">Deposit from bank</button> <button data-a="bankWithdrawUI">Withdraw to bank</button>
+        <div class="list" id="bankTxList"><p class="mute">Loading...</p></div></div>
       <div class="profilebox"><h3>Transaction history</h3><div class="list" id="walletHistoryList"><p class="mute">Loading...</p></div></div>
+      ${S.isAdmin ? `<div class="profilebox"><h3>Admin: bank transactions</h3><p class="mute">Every pending/settled/failed bank-adapter transfer, across all users.</p><div class="list" id="adminBankTxList"><p class="mute">Loading...</p></div></div>` : ''}
       <div class="profilebox"><h3>Devices &amp; sessions</h3><div class="list" id="sessionsList"><p class="mute">Loading...</p></div></div>
       <div class="profilebox"><h3>My reports</h3><p class="mute">Things you've reported, and how they were handled.</p><div class="list" id="reportsMineList"><p class="mute">Loading...</p></div></div>
       ${S.isAdmin ? `<div class="profilebox"><h3>Admin: moderation queue</h3>
@@ -134,9 +138,10 @@ function renderTab() {
         <button class="minor danger" data-a="dataDeleteUI">Delete my account</button>
       </div>`;
     act({ t: 'wallet_history' }).then(j => { if (j.ok) { S.walletHistory = j.list; renderWalletHistoryList(); } });
+    act({ t: 'bank_tx_mine' }).then(j => { if (j.ok) { S.bankTxMine = j.list; renderBankTxList(); } });
     act({ t: 'sessions_mine' }).then(j => { if (j.ok) { S.sessionsMine = j.list; renderSessionsList(); } });
     act({ t: 'reports_mine' }).then(j => { if (j.ok) { S.reportsMine = j.list; renderReportsMineList(); } });
-    if (S.isAdmin) loadAdminQueue();
+    if (S.isAdmin) { loadAdminQueue(); act({ t: 'bank_tx_list' }).then(j => { if (j.ok) { S.adminBankTx = j.list; renderAdminBankTxList(); } }); }
   } else if (S.tab === 'shops') {
     renderShops(view);
   } else if (S.tab === 'rides') {
@@ -157,6 +162,18 @@ function money(c) { return 'R' + (c / 100).toFixed(2); }
 function renderWalletHistoryList() {
   const el = $('#walletHistoryList'); if (!el) return;
   el.innerHTML = S.walletHistory.map(t => `<div class="row"><div><b>${esc(t.ref || (t.direction === 'in' ? 'Received' : 'Sent'))}</b>${t.counterparty ? ` · ${esc(t.counterparty)}` : ''}<br><small class="mute">${timeAgo(t.ts)}</small></div><span class="${t.direction === 'in' ? 'amount-in' : 'amount-out'}">${t.direction === 'in' ? '+' : '-'}${money(t.cents)}</span></div>`).join('') || '<p class="mute">No transactions yet.</p>';
+}
+const BANK_TX_STATUS_LABEL = { pending: 'Pending', settled: 'Settled', failed: 'Failed' };
+function bankTxRowHTML(t, withUser) {
+  return `<div class="row"><div><b>${t.kind === 'deposit' ? 'Deposit from bank' : 'Withdrawal to bank'}</b>${withUser ? ` · @${esc(t.user)}` : ''}<br><small class="mute">${esc(BANK_TX_STATUS_LABEL[t.status] || t.status)} · ${esc(t.provider || '')} · ${timeAgo(t.ts)}</small></div><span class="${t.kind === 'deposit' ? 'amount-in' : 'amount-out'}">${t.kind === 'deposit' ? '+' : '-'}${money(t.cents)}</span></div>`;
+}
+function renderBankTxList() {
+  const el = $('#bankTxList'); if (!el) return;
+  el.innerHTML = S.bankTxMine.map(t => bankTxRowHTML(t, false)).join('') || '<p class="mute">No bank transfers yet.</p>';
+}
+function renderAdminBankTxList() {
+  const el = $('#adminBankTxList'); if (!el) return;
+  el.innerHTML = S.adminBankTx.map(t => bankTxRowHTML(t, true)).join('') || '<p class="mute">No bank transfers anywhere yet.</p>';
 }
 function renderSessionsList() {
   const el = $('#sessionsList'); if (!el) return;
@@ -831,6 +848,25 @@ const A = {
     modal('Send money', `<input id="smamt" placeholder="Amount (R)" type="number" step="0.01"><input id="smpin" placeholder="PIN (if required)" type="password">`, 'Send', async () => {
       const cents = Math.round(Number($('#smamt').value) * 100);
       const j = await act({ t: 'send_money', to, cents, pin: $('#smpin').value }); if (!j.ok) { alert(j.error); return false; }
+      return true;
+    });
+  },
+  bankDepositUI: () => {
+    modal('Deposit from bank', `<input id="bdamt" placeholder="Amount (R)" type="number" step="0.01">`, 'Continue', async () => {
+      const cents = Math.round(Number($('#bdamt').value) * 100);
+      const j = await act({ t: 'bank_deposit_request', cents }); if (!j.ok) { alert(j.error); return false; }
+      window.open(j.redirectUrl, '_blank');
+      toast('Approve the payment in the window that opened, then check back here');
+      act({ t: 'bank_tx_mine' }).then(r => { if (r.ok) { S.bankTxMine = r.list; renderBankTxList(); } });
+      return true;
+    });
+  },
+  bankWithdrawUI: () => {
+    modal('Withdraw to bank', `<p class="mute">Balance: R${(S.balance / 100).toFixed(2)}</p><input id="bwamt" placeholder="Amount (R)" type="number" step="0.01">`, 'Withdraw', async () => {
+      const cents = Math.round(Number($('#bwamt').value) * 100);
+      const j = await act({ t: 'bank_withdraw_request', cents }); if (!j.ok) { alert(j.error); return false; }
+      toast('Withdrawal requested - it will settle shortly');
+      act({ t: 'bank_tx_mine' }).then(r => { if (r.ok) { S.bankTxMine = r.list; renderBankTxList(); } });
       return true;
     });
   },

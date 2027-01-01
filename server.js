@@ -45,11 +45,11 @@ function hit(key, n, ms) {
 function loadDb() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); }
   catch {
-    return { users: {}, rooms: {}, friends: {}, pending: [], blocks: {}, follows: {}, ledger: {}, walletTx: [], shops: {}, orders: {}, rides: {}, statuses: {}, circles: {}, circleInvites: [], reports: {} };
+    return { users: {}, rooms: {}, friends: {}, pending: [], blocks: {}, follows: {}, ledger: {}, walletTx: [], bankTx: [], shops: {}, orders: {}, rides: {}, statuses: {}, circles: {}, circleInvites: [], reports: {} };
   }
 }
 const db = loadDb();
-for (const k of ['users', 'rooms', 'friends', 'pending', 'blocks', 'follows', 'ledger', 'walletTx', 'shops', 'orders', 'rides', 'statuses', 'circles', 'circleInvites', 'reports']) if (db[k] === undefined) db[k] = (k === 'pending' || k === 'circleInvites' || k === 'walletTx') ? [] : {};
+for (const k of ['users', 'rooms', 'friends', 'pending', 'blocks', 'follows', 'ledger', 'walletTx', 'bankTx', 'shops', 'orders', 'rides', 'statuses', 'circles', 'circleInvites', 'reports']) if (db[k] === undefined) db[k] = (k === 'pending' || k === 'circleInvites' || k === 'walletTx' || k === 'bankTx') ? [] : {};
 let saveTimer = null;
 function save() { clearTimeout(saveTimer); saveTimer = setTimeout(() => { try { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch {} }, 150); }
 // Anything that moves money is written to disk immediately, not on the small debounce above - a transfer a
@@ -151,6 +151,74 @@ const bank = {
   },
   credit(acct, cents, ref) { ledger[acct] = (ledger[acct] || 0) + cents; audit('credit', { acct, cents, ref }); walletTxAdd({ from: null, to: acct, cents, ref }); },
 };
+
+// ---------- bank-payout adapter scaffold (Phase 7b) ----------
+// The goal: real money should move between this wallet and a user's ACTUAL bank account, across every South
+// African bank, without writing new backend code for each bank. The way that's actually done in practice is
+// NOT one integration per bank - it's one integration with a single payment aggregator/PSP (e.g. Stitch, Ozow,
+// PayFast, Peach Payments) that has already built the "reaches every SA bank" part behind one API, covering
+// PayShap (instant, phone-number-addressed), Instant EFT and traditional EFT. So this server only ever talks
+// to ONE adapter interface - BankAdapter below - and whichever PSP is configured implements it; adding a new
+// bank later is a user choosing their own bank inside the PSP's own hosted flow, never a server.js change.
+//
+// This sandbox's network is allow-listed to package registries only and cannot reach any real PSP's API, so
+// MockBankAdapter is what's wired up for now - it behaves the way a real adapter would (pending -> a redirect
+// the user approves on their side -> an async, signature-verified webhook settles it) without actually moving
+// real rand. Swapping in a real PSP later means writing ONE new adapter object with this same shape and
+// pointing BANK_ADAPTER at it - nothing else in this file changes.
+const BANK_WEBHOOK_SECRET = process.env.BANK_WEBHOOK_SECRET || crypto.randomBytes(32).toString('hex'); // per-boot if unset (demo only - a real deployment pins this in env so restarts don't invalidate in-flight webhooks)
+function signBankRef(ref) { return crypto.createHmac('sha256', BANK_WEBHOOK_SECRET).update(ref).digest('hex'); }
+function verifyBankSignature(ref, sig) {
+  try { return crypto.timingSafeEqual(Buffer.from(signBankRef(ref), 'hex'), Buffer.from(String(sig || ''), 'hex')); } catch { return false; }
+}
+function bankTxAdd(entry) { const tx = { id: id(), ts: Date.now(), status: 'pending', ...entry }; db.bankTx.push(tx); saveSync(); return tx; }
+function bankTxByRef(ref) { return db.bankTx.find(t => t.ref === ref); }
+// interface: { name, initiateDeposit(u, cents) -> {tx, redirectUrl}, initiateWithdrawal(u, cents) -> {tx}, settleDeposit(ref, sig) -> tx }
+const MockBankAdapter = {
+  name: 'Mock PSP (sandbox - no real bank reachable from here)',
+  // A deposit's cents only reach the wallet once the user "approves" on the bank side and the signed webhook
+  // fires - exactly like a real PayShap/Instant EFT redirect flow, never credited up-front.
+  initiateDeposit(u, cents) {
+    const ref = id();
+    const tx = bankTxAdd({ ref, kind: 'deposit', user: u, cents, provider: this.name });
+    return { tx, redirectUrl: '/mock-bank/confirm/' + ref };
+  },
+  // A withdrawal leaves the user's SPENDABLE wallet immediately (money they can't still spend while "in
+  // flight" to their bank) by moving it into a holding account, same as a real payout debits your balance
+  // right away even though the bank transfer itself takes a little longer to land.
+  initiateWithdrawal(u, cents) {
+    const ref = id();
+    bank.transfer(A(u), 'bank:pending', cents, 'Withdrawal to bank (pending)');
+    const tx = bankTxAdd({ ref, kind: 'withdrawal', user: u, cents, provider: this.name });
+    // Simulate the PSP's own async settlement webhook arriving a little later - in production this is a real
+    // inbound HTTP call from the PSP, signature-verified exactly like settleDeposit below.
+    setTimeout(() => { try { this.settleWithdrawal(ref, signBankRef(ref)); } catch {} }, 1500);
+    return { tx };
+  },
+  // Called from the mock "bank approval" page below, standing in for a real PSP's server-to-server webhook.
+  // The signature check is real (HMAC-SHA256, timing-safe compare) even though the caller here is mocked -
+  // a real adapter swaps in the PSP's own signature scheme but keeps this same verify-then-settle shape.
+  settleDeposit(ref, sig) {
+    const tx = bankTxByRef(ref); if (!tx || tx.kind !== 'deposit') throw new Error('Unknown deposit reference');
+    if (!verifyBankSignature(ref, sig)) throw new Error('Bad webhook signature');
+    if (tx.status !== 'pending') return tx;
+    bank.credit(A(tx.user), tx.cents, 'Bank deposit'); pushBalance(tx.user);
+    tx.status = 'settled'; tx.settledAt = Date.now(); saveSync();
+    return tx;
+  },
+  settleWithdrawal(ref, sig) {
+    const tx = bankTxByRef(ref); if (!tx || tx.kind !== 'withdrawal') throw new Error('Unknown withdrawal reference');
+    if (!verifyBankSignature(ref, sig)) throw new Error('Bad webhook signature');
+    if (tx.status !== 'pending') return tx;
+    ledger['bank:pending'] = (ledger['bank:pending'] || 0) - tx.cents; // money has genuinely left the system to the user's real bank
+    audit('bank_payout_settled', { user: tx.user, cents: tx.cents, ref });
+    tx.status = 'settled'; tx.settledAt = Date.now(); saveSync();
+    return tx;
+  },
+};
+const BANK_ADAPTER = MockBankAdapter;
+function bankTxMine(u) { return db.bankTx.filter(t => t.user === u).sort((a, b) => b.ts - a.ts); }
+
 function pay(u, b, to, cents, ref, from = A(u)) {
   const usr = getUser(u);
   cents = Math.round(Number(cents));
@@ -172,6 +240,7 @@ function pushBalance(...ns) { ns.forEach(n => { if (getUser(n)) push(n, { t: 'ba
 // never routed through anyone's personal wallet in between, so "the merchant never actually got paid before
 // delivering" and "a cancelled order's money came from nowhere" are both structurally impossible.
 function escrowAcct(kind, orderId) { return 'escrow:' + kind + ':' + orderId; }
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 
 // ---------- audit log (append-only, in memory + a rolling file; never user-facing) ----------
 const AUDIT_FILE = path.join(DIR, 'audit.log');
@@ -589,7 +658,7 @@ const ACTIONS = {
       ok: true,
       exportedAt: Date.now(),
       profile: { username: usr.username, created: usr.created, bio: usr.bio, photo: usr.photo, hasPin: !!usr.pin, verifyTier: usr.verifyTier || 0, suspended: !!usr.suspended },
-      wallet: { balanceCents: bank.balance(A(u)), history: walletHistoryFor(A(u), 10000) },
+      wallet: { balanceCents: bank.balance(A(u)), history: walletHistoryFor(A(u), 10000), bankTransfers: bankTxMine(u) },
       friends: friendsOf(u), blocked: blocksOf(u),
       friendRequests: { incoming: db.pending.filter(p => p.to === u).map(p => p.from), outgoing: db.pending.filter(p => p.from === u).map(p => p.to) },
       chats: rooms,
@@ -709,6 +778,31 @@ const ACTIONS = {
   wallet_history(u, b) {
     const limit = Math.min(500, Math.max(1, Math.round(Number(b.limit)) || 50));
     return { ok: true, list: walletHistoryFor(A(u), limit) };
+  },
+  bank_deposit_request(u, b) {
+    const cents = Math.round(Number(b.cents));
+    if (!Number.isFinite(cents) || cents <= 0) throw new Error('Enter a valid amount');
+    if (cents > 5_000_000) throw new Error('Single deposits are capped at R50,000 in this demo');
+    const { tx, redirectUrl } = BANK_ADAPTER.initiateDeposit(u, cents);
+    return { ok: true, ref: tx.ref, status: tx.status, redirectUrl, provider: BANK_ADAPTER.name };
+  },
+  bank_withdraw_request(u, b) {
+    const cents = Math.round(Number(b.cents));
+    if (!Number.isFinite(cents) || cents <= 0) throw new Error('Enter a valid amount');
+    if (bank.balance(A(u)) < cents) throw new Error('Insufficient wallet balance');
+    const { tx } = BANK_ADAPTER.initiateWithdrawal(u, cents);
+    pushBalance(u);
+    return { ok: true, ref: tx.ref, status: tx.status, provider: BANK_ADAPTER.name };
+  },
+  bank_tx_mine(u) { return { ok: true, list: bankTxMine(u) }; },
+  // Admin scaffold: a human operator's view onto every pending/settled/failed bank-adapter transaction across
+  // every user, so once a real PSP is wired in there's already somewhere to see what it's doing and notice a
+  // transfer stuck in "pending" - exactly the kind of screen a real payments integration needs from day one.
+  bank_tx_list(u, b) {
+    if (!isAdmin(u)) throw new Error('Not authorized');
+    let list = db.bankTx.slice().sort((a, c) => c.ts - a.ts);
+    const status = String(b.status || ''); if (status) list = list.filter(t => t.status === status);
+    return { ok: true, list: list.slice(0, 500) };
   },
   set_pin(u, b) {
     const pin = String(b.pin || ''); if (!/^\d{4,6}$/.test(pin)) throw new Error('PIN must be 4-6 digits');
@@ -1191,6 +1285,30 @@ const server = http.createServer(async (req, res) => {
       }
       return json(res, 404, { error: 'Unknown partner API endpoint' });
     } catch (e) { return json(res, 400, { error: e.message || 'Something went wrong' }); }
+  }
+
+  // Phase 7b mock bank adapter: stands in for where a real PSP (Stitch/Ozow/etc.) would redirect the user to
+  // approve a deposit inside their OWN banking app, then call our server back on a signed webhook once they
+  // do. No session cookie is involved here on purpose - a real bank's redirect/webhook never carries OUR
+  // cookies either, only the opaque reference it was given when the deposit was initiated.
+  if (pth.startsWith('/mock-bank/confirm/') && (req.method === 'GET' || req.method === 'POST')) {
+    const ref = decodeURIComponent(pth.slice('/mock-bank/confirm/'.length));
+    const tx = bankTxByRef(ref);
+    res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'unsafe-inline'");
+    if (!tx || tx.kind !== 'deposit') { res.writeHead(404, { 'Content-Type': 'text/html' }); return res.end('<p>Unknown or expired deposit reference.</p>'); }
+    if (req.method === 'POST') {
+      // This POST is standing in for the PSP's real server-to-server webhook - it computes the SAME signature
+      // a real provider's webhook would carry, and settleDeposit verifies it exactly as it would for real.
+      try { BANK_ADAPTER.settleDeposit(ref, signBankRef(ref)); } catch (e) { res.writeHead(400, { 'Content-Type': 'text/html' }); return res.end('<p>' + esc(e.message) + '</p>'); }
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      return res.end('<!doctype html><meta charset="utf-8"><body style="font-family:system-ui;max-width:420px;margin:60px auto;text-align:center"><h2>Payment approved</h2><p>R' + (tx.cents / 100).toFixed(2) + ' is on its way to your RSA Chat wallet.</p><p><a href="/">Return to RSA Chat</a></p></body>');
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    return res.end('<!doctype html><meta charset="utf-8"><body style="font-family:system-ui;max-width:420px;margin:60px auto;text-align:center">' +
+      '<h2>' + esc(tx.provider) + '</h2><p>Mock bank approval screen — standing in for your real banking app.</p>' +
+      '<p>Approve a deposit of <b>R' + (tx.cents / 100).toFixed(2) + '</b> into your RSA Chat wallet?</p>' +
+      '<form method="POST"><button style="padding:10px 20px;font-size:16px">Approve in my banking app</button></form>' +
+      '</body>');
   }
 
   // Tier 2 (Phase 6b): a merchant's custom HTML/JS storefront is served from its OWN response here, with its
